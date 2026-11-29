@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -31,6 +32,14 @@ type searchFailure struct {
 	status int
 	msg    string
 	hint   string
+	// kind / retryAfter / emptyContent / err 只给北向适配面（search_adapter.go）用：
+	// 它必须把上游故障映射成 DeepSeek 契约里的固定 code（401→500、402→500、
+	// 429→429、空正文→404），仅靠 status+msg 无法区分。既有出口（messages /
+	// webFetch）不读这些字段，语义不变。
+	kind         upstream.ErrKind
+	retryAfter   time.Duration
+	emptyContent bool
+	err          error
 }
 
 // searchMetaFromRequest 从入站请求头提取会话头族并补全聚合主键。
@@ -72,6 +81,8 @@ func rotateAgentTool[T any](h *Handler, ctx context.Context, op string, call fun
 	var lastErr error
 	var lastStatus int
 	var lastKind upstream.ErrKind
+	var lastRetryAfter time.Duration
+	var lastEmptyContent bool
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		acct := h.cfg.Pool.PickExcluding(tried)
@@ -97,6 +108,7 @@ func rotateAgentTool[T any](h *Handler, ctx context.Context, op string, call fun
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) {
 					lastStatus, lastKind = ue.Status, ue.Kind
+					lastRetryAfter, lastEmptyContent = ue.RetryAfter, ue.EmptyContent
 					h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
 				} else {
 					h.cfg.Pool.NoteFailures(acct.UID)
@@ -134,6 +146,7 @@ func rotateAgentTool[T any](h *Handler, ctx context.Context, op string, call fun
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
 			lastStatus, lastKind = ue.Status, ue.Kind
+			lastRetryAfter, lastEmptyContent = ue.RetryAfter, ue.EmptyContent
 			// 与 chat 复用同一错误策略：余额不足/限流/WAF/账号故障各自冷却或熔断，
 			// model 传空——这类调用没有模型维度，不写模型级冷却。
 			h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
@@ -171,14 +184,21 @@ func rotateAgentTool[T any](h *Handler, ctx context.Context, op string, call fun
 	if errors.As(lastErr, &ue) {
 		// 无模型维度（bareModel 传空、无图片判定），其余判定口径与 chat 一致。
 		return zero, &searchFailure{
-			status: status,
-			msg:    ue.Msg,
-			hint:   h.hintOf(ue.Kind, ue.Msg, "", false, ue),
+			status:       status,
+			msg:          ue.Msg,
+			hint:         h.hintOf(ue.Kind, ue.Msg, "", false, ue),
+			kind:         lastKind,
+			retryAfter:   lastRetryAfter,
+			emptyContent: lastEmptyContent,
+			err:          lastErr,
 		}
 	}
 	return zero, &searchFailure{
-		status: status,
-		msg:    lastErr.Error(),
-		hint:   hint,
+		status:     status,
+		msg:        lastErr.Error(),
+		hint:       hint,
+		kind:       lastKind,
+		retryAfter: lastRetryAfter,
+		err:        lastErr,
 	}
 }

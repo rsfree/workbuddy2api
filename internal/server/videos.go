@@ -268,7 +268,7 @@ func (h *Handler) videoTask(w http.ResponseWriter, r *http.Request) {
 		entry.recorded = true
 		h.videoMu.Unlock()
 		if shouldRecord {
-			h.recordVideoUsage(acct, entry.model, out.Credit)
+			h.recordMediaUsage(acct, entry.model, out.Credit)
 		}
 	}
 	if out.RequestID != "" {
@@ -277,8 +277,8 @@ func (h *Handler) videoTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
-// recordVideoUsage 把成片积分写进用量记录器（与图像同一口径：按出票账号的域记账）。
-func (h *Handler) recordVideoUsage(acct *auth.Auth, model string, credit float64) {
+// recordMediaUsage 把媒体产物积分写进用量记录器（图像/视频同一口径：按出票账号的域记账）。
+func (h *Handler) recordMediaUsage(acct *auth.Auth, model string, credit float64) {
 	if h.cfg.Usage == nil || acct == nil {
 		return
 	}

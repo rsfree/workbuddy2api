@@ -102,6 +102,10 @@ type Error struct {
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
+	// EmptyContent 标记「HTTP 200 + code=0 但正文为空」这类抓取结果。
+	// 北向适配面要据此回 404 fetch_no_content（而不是当成上游故障 5xx），
+	// 但又不能改变既有 /v1/fetch 的出口语义，故用独立标记而不是新 Kind。
+	EmptyContent bool
 }
 
 func (e *Error) Error() string {

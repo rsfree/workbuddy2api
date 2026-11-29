@@ -129,7 +129,11 @@ func (c *Client) doFetch(a *auth.Auth, req *http.Request) (*FetchOutcome, error)
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		e := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			e.RetryAfter = d
+		}
+		return nil, e
 	}
 	var parsed struct {
 		Code int    `json:"code"`
@@ -150,8 +154,9 @@ func (c *Client) doFetch(a *auth.Auth, req *http.Request) (*FetchOutcome, error)
 	out := parsed.FetchOutcome
 	if strings.TrimSpace(out.Content) == "" {
 		// 200 且 code=0 但正文为空：多半是目标页需要登录/被风控。按请求级错误处理，
-		// 不罚账号（换号也拿不到同一页面的内容）。
-		return nil, &Error{Kind: ErrClient, Status: resp.StatusCode,
+		// 不罚账号（换号也拿不到同一页面的内容）。EmptyContent 供北向适配面
+		// 映射成 404 fetch_no_content（既有 /v1/fetch 的出口语义不变）。
+		return nil, &Error{Kind: ErrClient, Status: resp.StatusCode, EmptyContent: true,
 			Msg: fmt.Sprintf("upstream returned empty content for %s (status_code=%d)", out.URL, out.StatusCode)}
 	}
 	if out.URL == "" {

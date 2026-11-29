@@ -36,6 +36,9 @@ docs/
 !README.md
 # 部署单元的说明书属于运维必需，随单元一起进库
 !deploy/login-remote/README.md
+# 适配面契约（capabilities + 说明）是调用方的对接依据，随目录一起进库；
+# README 的 /v1/tools/* 章节直接引用它，落库才不会出现悬空链接
+!search-adapter/*.md
 
 # Windows binaries
 /wb2api.exe

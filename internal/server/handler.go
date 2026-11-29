@@ -199,6 +199,11 @@ type Handler struct {
 	// 查询必须用提交时的同一个号；进程内状态，重启即失效（不落盘凭据）。
 	videoMu    sync.Mutex
 	videoTasks map[string]*videoTaskEntry
+
+	// imageAsyncMu/imageAsyncTasks 图像后处理（异步）任务 → 出票账号的映射。
+	// 与视频同因：上游按账号隔离任务，查询必须用提交时的同一个号。
+	imageAsyncMu    sync.Mutex
+	imageAsyncTasks map[string]*imageAsyncTaskEntry
 }
 
 // NewHandler 构建 handler。
@@ -244,6 +249,20 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
 	// 网页正文抓取（JSON，见 fetch.go）：搜索给链接、抓取给全文，两者互补。
 	h.mux.HandleFunc("POST /v1/fetch", h.withAuth(h.webFetch))
+	// DeepSeek Search/Fetch 北向适配面（见 search_adapter.go）：/v1/tools/search
+	// 与 /v1/tools/fetch 是契约路径，形状/错误码与 /v1/search/messages、/v1/fetch
+	// 不同。注册不带方法的模式是为了自行渲染 405/404 的标准错误体（net/http 的
+	// 默认 405/404 是纯文本，且会把 /v1/tools 301 到 /v1/tools/）。
+	h.mux.HandleFunc("/v1/tools/search", h.withSearchAdapterAuth(h.searchToolsSearch))
+	h.mux.HandleFunc("/v1/tools/fetch", h.withSearchAdapterAuth(h.searchToolsFetch))
+	h.mux.HandleFunc("/v1/tools", h.searchToolsNotFound)
+	h.mux.HandleFunc("/v1/tools/", h.searchToolsNotFound)
+	// 图像后处理（异步投影，见 image_async.go）：创建拿 task_id，再轮询终态。
+	// 与同步 /v1/images/generations 并存：那条走 hunyuan-image-* 生成，这条走 vod-* 后处理。
+	if h.imagesCfg().Enabled {
+		h.mux.HandleFunc("POST /async/v1/images/generations", h.withAuth(h.asyncImageCreate))
+		h.mux.HandleFunc("GET /async/v1/images/generations/{task_id}", h.withAuth(h.asyncImageTask))
+	}
 	// 视频生成（异步任务，见 videos.go）：提交拿 task_id，再用 GET 轮询成片。
 	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.videoGenerations))
 	h.mux.HandleFunc("GET /v1/videos/{id}", h.withAuth(h.videoTask))
@@ -300,7 +319,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // 不记账等于在面板「请求记录」里完全看不见搜索流量（此前正是如此——只挂
 // /v1/chat/completions 一个硬编码路径）。
 func (h *Handler) tracedRequest(r *http.Request) bool {
-	if r.Method == http.MethodGet && isVideoPollPath(r.URL.Path) {
+	if r.Method == http.MethodGet && (isVideoPollPath(r.URL.Path) || isImageAsyncTaskPath(r.URL.Path)) {
 		return true // 轮询也是真实上游调用，面板要能看见任务查询
 	}
 	if r.Method != http.MethodPost {
@@ -308,17 +327,17 @@ func (h *Handler) tracedRequest(r *http.Request) bool {
 	}
 	return r.URL.Path == "/v1/chat/completions" || isSearchPath(r.URL.Path) ||
 		isFetchPath(r.URL.Path) || isImagePath(r.URL.Path) || isVideoPath(r.URL.Path) ||
-		isProtoPath(r.URL.Path)
+		isProtoPath(r.URL.Path) || r.URL.Path == "/async/v1/images/generations"
 }
 
 // isSearchPath 判断是否为搜索端点。
 func isSearchPath(path string) bool {
-	return path == "/v1/search/messages"
+	return path == "/v1/search/messages" || path == "/v1/tools/search"
 }
 
 // isFetchPath 判断是否为网页抓取端点。
 func isFetchPath(path string) bool {
-	return path == "/v1/fetch"
+	return path == "/v1/fetch" || path == "/v1/tools/fetch"
 }
 
 // isVideoPath 判断是否为视频端点（提交或轮询）。
@@ -329,6 +348,11 @@ func isVideoPath(path string) bool {
 // isVideoPollPath 判断是否为视频任务轮询（/v1/videos/{id}）。
 func isVideoPollPath(path string) bool {
 	return strings.HasPrefix(path, "/v1/videos/") && path != "/v1/videos/generations"
+}
+
+// isImageAsyncTaskPath 判断是否为图像后处理任务轮询。
+func isImageAsyncTaskPath(path string) bool {
+	return strings.HasPrefix(path, "/async/v1/images/generations/")
 }
 
 // isImagePath 判断是否为图像端点。与 chat 一样进请求日志/指标账本：

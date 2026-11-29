@@ -169,7 +169,12 @@ func (c *Client) doSearch(a *auth.Auth, req *http.Request) (*SearchOutcome, erro
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		e := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		// 北向适配面要把 429 的等待时长透传成 Retry-After；既有出口不读该字段。
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			e.RetryAfter = d
+		}
+		return nil, e
 	}
 	// 成功响应没有 data 包裹：code/msg 与结果字段同级，用嵌入结构一次性解出。
 	var parsed struct {

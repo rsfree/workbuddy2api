@@ -1,0 +1,126 @@
+{
+  "contract": "deepseek-search-fetch",
+  "contract_version": "2026-11",
+  "adapter_version": "1.0.0",
+  "generated_at": "2026-11-27T17:12:36Z",
+  "operations": {
+    "search": {
+      "provider": "workbuddy",
+      "count_max": 10,
+      "capabilities": {
+        "include_domains": {
+          "support": "forwarded",
+          "code": "site_forwarded",
+          "detail": "上游只有 {query,type,max_results}，没有域名参数；site: 原样留在查询文本，由上游文本检索自行解析，语义不保证（实测 site:example.com 会返回站外结果）"
+        },
+        "exclude_domains": {
+          "support": "forwarded",
+          "code": "exclude_site_forwarded",
+          "detail": "-site: 同上，但使用独立码以区分语义丢失方向"
+        },
+        "languages": {
+          "support": "forwarded",
+          "code": "lang_forwarded",
+          "detail": "lang: 保留在查询文本，上游不保证消费"
+        },
+        "after": {
+          "support": "forwarded",
+          "code": "after_forwarded",
+          "detail": "after: 保留在查询文本；上游无发布时间过滤参数"
+        },
+        "before": {
+          "support": "forwarded",
+          "code": "before_forwarded",
+          "detail": "before: 保留在查询文本；after 晚于 before 时适配层直接返回空结果，避免无意义调用"
+        },
+        "ori_question": {
+          "support": "ignored",
+          "code": "ori_question_ignored",
+          "detail": "上游没有查询理解等价参数"
+        }
+      },
+      "need_content": {
+        "support": "structured",
+        "detail": "逐条调用上游 /agenttool/v1/webfetch 有界补全：页数 <= count，单页 1 MiB，总量 2 MiB，与检索共用 30s 预算；补不到的条目 content 留空并报 content_unavailable"
+      },
+      "score": {
+        "source": "unknown",
+        "unknown_value": 0
+      },
+      "authority": {
+        "source": "unknown",
+        "unknown_value": -1
+      },
+      "localization": {
+        "support": "ignored",
+        "code": "localization_ignored",
+        "detail": "上游无 IP 本地化参数；非 IP 字符串同样忽略，不报 400"
+      },
+      "date_precision": "unknown"
+    },
+    "fetch": {
+      "provider": "workbuddy",
+      "format": "markdown",
+      "max_bytes": 1048576,
+      "title": "empty",
+      "max_redirects": 0,
+      "allows_private": false
+    }
+  },
+  "limits": {
+    "request_body_bytes": 8192,
+    "upstream_timeout_seconds": 20,
+    "total_deadline_seconds": 30,
+    "backfill_max_pages": 10,
+    "page_max_bytes": 1048576,
+    "response_max_bytes": 2097152,
+    "retries": 0
+  },
+  "degradation_codes": [
+    "after_forwarded",
+    "before_forwarded",
+    "content_truncated",
+    "content_unavailable",
+    "count_limited",
+    "exclude_site_forwarded",
+    "lang_forwarded",
+    "localization_ignored",
+    "ori_question_ignored",
+    "site_forwarded"
+  ],
+  "error_codes": [
+    "invalid_request_error",
+    "invalid_api_key",
+    "fetch_forbidden",
+    "fetch_private_address",
+    "fetch_no_content",
+    "fetch_content_too_large",
+    "body_read_timeout",
+    "request_too_large",
+    "rate_limit_error",
+    "upstream_rate_limit",
+    "provider_not_configured",
+    "upstream_authentication_error",
+    "upstream_billing_error",
+    "upstream_request_rejected",
+    "upstream_invalid_response",
+    "upstream_network_error",
+    "upstream_service_error",
+    "upstream_timeout",
+    "deadline_exceeded"
+  ],
+  "notes": [
+    "query 长度按 Unicode 码位判定；契约允许 1 个字符，但上游 schema 要求 >= 2，适配层提前以 400 拒绝，避免把合法的单字查询误报成 5xx。",
+    "上游只有一个 700–1024 字的长摘录字段：summary 取原文，snippet 按句子边界截到 200 字内（截断补省略号），因此不再产生 summary_fallback。",
+    "上游 401/403 一律映射为 500 upstream_authentication_error，绝不透传为北向 401/403；错误 message 固定文案，不回贴上游原文。",
+    "上游 402/14018 映射为 500 upstream_billing_error（本部署不声明北向余额语义）。",
+    "重试以「换号」形式发生（max_rotate 默认 3），不做同号退避重试；无 408/429/5xx 的重试预算。",
+    "rerank_score 恒为 0：0 同时表示未知与最低，禁止跨 provider 比较；结果保持上游顺序。",
+    "date 恒为 null，authority 恒为 -1，site_name 仅在上游给出站点显示名时使用（不拿 hostname 冒充），site_icon 仅在上游给出 favicon 时使用。",
+    "Fetch 的 SSRF 防护分两层：本层拦截字面私网 IP 与非 80/443 端口；DNS 解析与重定向逐跳校验由上游服务端负责，本层未独立验证其覆盖度。",
+    "Fetch 的 max_redirects 记为 0 表示本层不跟随重定向；实际跳转由上游处理，跳数上限不可观测。",
+    "去重键按 wire-contract §8 规范化（scheme/host 小写、去尾点、path 去尾斜杠、丢弃 utm_*/gclid/fbclid、参数排序），返回首次出现的原始 URL。",
+    "Fetch 的 SSRF 防护分两层：本层只拦字面私网 IP 与非 80/443 端口（schema 无对应枚举，故不填 ssrf_guard）；DNS 解析与重定向逐跳校验由上游负责，未独立验证。",
+    "Fetch 的 title 优先用上游值；当上游把站点名当标题（<=8 字）或标题为空，且正文开头 20 行内有更长的一级标题时，改用该 H1（页面自身标题，不臆造）。"
+  ]
+}

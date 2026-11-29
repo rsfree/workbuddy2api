@@ -66,8 +66,9 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 帧按规范白名单重建；非流式由本地聚合为单响应 |
 | 🤝 **双协议前门** | `POST /v1/messages`（Anthropic Messages）与 `POST /v1/responses`（OpenAI Responses）把 Claude Code / Codex 等客户端接进来：请求翻成 chat 形态、响应（含 SSE）翻回目标协议，中间复用同一条选号 / 粘性 / 轮转 / 冷却 / 记账链路；另提供 `POST /v1/messages/count_tokens`（按真实 `usage.prompt_tokens` 在线自校准的输入估算） |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入（`thinking.type=enabled` + 默认档）、`reasoning_content` 多轮回填、effort 档位自动降级 |
-| 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
+| 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；另提供 DeepSeek 契约形态 `POST /v1/tools/search`（严格类型 / 10 字段 / 降级报码，见 `search-adapter/search-adapter.md`）。复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
 | 🎨 **图像生成** | `POST /v1/images/generations`（文生图）与 `POST /v1/images/edits`（图生图，multipart / JSON）把上游 `/v2/images/*` 包成 OpenAI images 形态；另提供 **chat 前门**：`/v1/chat/completions` 选图像模型即可直接生图（`stream` 回 SSE）。复用账号池 / 租约 / 冷却 / 用量积分记账。默认 `hunyuan-image-alpha` 与 `hunyuan-image-alpha-edit` |
+| 🩹 **图像后处理（异步）** | `POST /async/v1/images/generations` 创建 + `GET /async/v1/images/generations/{task_id}` 轮询，对接上游 `/v2/async/images/*`：擦除水印、修复、保真增强、人像美颜、抠图（`vod-*`）。只交付 URL、失败也是 200 + `status:"failure"`，任务按出票账号查询 |
 | 📄 **网页抓取** | `POST /v1/fetch` 把上游 `/agenttool/v1/webfetch` 包成 JSON 端点：给 URL 返回 `title` + markdown 正文。公众号文章实测 0.2s 拿到全文，补上搜索只能给 snippet 的缺口；复用账号轮转 / 租约 / 错误冷却 |
 | 🎬 **视频生成** | `POST /v1/videos/generations` 提交异步任务 + `GET /v1/videos/{id}` 轮询成片，对接上游 `/v2/videos/*`。支持首帧/尾帧、参考图 ≤9 / 视频 ≤3 / 音频 ≤3、分辨率与比例；任务→账号映射在内存保留 2h。默认 `minimax-video-h3`，另有 `kling-video-v3`（最高 4K） |
 | 💬 **系统提示词体系** | 网关自有提示词替换客户端 system（默认 `custom`），从源头消灭 system 来源的内容误报；`passthrough` 遇拦截自动降级重试 |
@@ -396,6 +397,40 @@ curl -s http://localhost:7863/v1/images/edits \
 - **分辨率与积分（同账号实测，按张计费，不随像素涨）**：`hunyuan-image-alpha` 支持 `512x512` / `1024x1024` / `2048x2048` / `1024x1536`，均为 **5.71 credits/张**；`4096x4096` 返回 `14402 unsupported_image_size`（不扣费）。`hunyuan-image-v3.0` 实测仅支持 `1024x1024`（**10.57 credits/张**），`2048x2048` / `4096x4096` 均被拒（不扣费）。价格随上游牌价变动，以响应里的 `usage.credit` 为准。
 - **诊断头**：`X-WB2A-Image-Model`（实际模型）、`X-WB2A-Model-Fallback`（未知模型兜底替换）、`X-WB2A-Image-Route`（generations 自动转 edits）、`X-WB2A-Upstream-Request-Id`。
 - **超时**：`images.deadline_seconds` 是总预算（默认 420s，跨账号轮转）；上游排队慢时不会再被 chat 的 60s 首字节超时误杀（图像走独立 HTTP client，首字节上限 15 分钟）。
+
+### 图像后处理（异步）`POST /async/v1/images/generations` + `GET /async/v1/images/generations/{task_id}`
+
+`vod-*` 图像处理模型（擦除水印 / 修复 / 保真增强 / 人像美颜 / 抠图）在上游是**异步任务**，
+网关按 image-adapter 技能的异步投影把它包成创建 + 轮询两步。
+
+```bash
+# 1) 创建：202 + 只有 task_id
+curl -s http://localhost:7863/async/v1/images/generations \
+  -H "Authorization: Bearer your-api-key" -H "Content-Type: application/json" \
+  -d '{"model":"vod-image-erase","image":"https://example.com/a.png","prompt":"去掉右下角水印"}'
+# {"task_id":"1439661065-ProcessImageAsync-..."}
+
+# 2) 轮询：202 = 未完成（queued / in_progress），200 = 终态
+curl -s http://localhost:7863/async/v1/images/generations/<task_id> \
+  -H "Authorization: Bearer your-api-key"
+# 成功：{"task_id":"...","id":"...","object":"image.generation.task","created":1795797587,
+#        "status":"succeeded","data":[{"url":"https://....vod-qcloud.com/....png"}],"usage":{"credit":0.68}}
+# 失败：HTTP 200 + "status":"failure" + error{code,message}
+```
+
+- **模型**：`vod-image-erase` / `vod-image-restore` / `vod-image-enhance-fidelity` /
+  `vod-portrait-beauty` / `vod-image-matting`（前四个按次计费，抠图实测 13.4 credits/次）
+- **`model` 必填**：没有渠道级默认值，网关不替调用方选一个收费动作
+- **载体**：`image` 支持 `http(s)` URL 或 base64 / data URI（数组亦可），但**一次请求只允许一种**；
+  混用直接 400（上游没有定义，网关不下载、不猜）
+- **只交付 URL**：`response_format` 无条件改写成 `url`（传 `b64_json` 不报错）；
+  上游只回 base64 时判 `failure` + `carrier_unavailable`，任务行不存图片字节
+- **状态词**：`queued` / `in_progress` / `succeeded` / `failure`；失败也是 200，
+  避免客户端把「已失败的任务」当查询失败而无限重试
+- **错误信封**：方舟两键 `{"error":{"code","message"}}`；上游 401/403/5xx 收敛为 502
+  `InternalServiceError`，不回显上游报文
+- **任务归属**：task → 出票账号的映射在内存保留 2h，重启即失效（不落盘凭据）；
+  结果 URL 在上游只有 **10 分钟**有效期，要长期保存请自行转存
 
 ## 配置说明
 
@@ -951,6 +986,31 @@ curl -s http://localhost:7863/v1/fetch \
 - 只接受 `http` / `https`；`file://`、`javascript:` 等直接 400
 - 抓取失败（目标页要求登录、被风控、超时）按请求级错误返回，不会把账号判死
 - 公众号文章无需 Cookie / 微信 UA，上游已处理；实测 0.2s / 3.5k 字全文
+
+### DeepSeek 搜索/抓取 `POST /v1/tools/search` + `POST /v1/tools/fetch`
+
+DeepSeek 官方 Search / Fetch 契约的适配面（`/v1/tools/*`），与上面的
+`/v1/search/messages`、`/v1/fetch` 并存且互不影响：前者是 Anthropic Messages 形态、
+后者是项目自定义形态，只有这两条新路径严格遵循 DeepSeek 的形状与错误码。
+
+```bash
+curl -s http://localhost:7863/v1/tools/search \
+  -H "Authorization: Bearer your-api-key" -H "Content-Type: application/json" \
+  -d '{"query":"deepseek","count":5,"need_content":false}'
+
+curl -s http://localhost:7863/v1/tools/fetch \
+  -H "Authorization: Bearer your-api-key" -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/"}'
+```
+
+- 严格类型：`count:"5"`、`need_content:"true"`、`count:5.0` 一律 400；未知字段忽略
+- 结果固定 10 字段；上游没有的字段按契约空值：`date:null`、`authority:-1`、`rerank_score:0`
+- 上游没有域名/语言/日期/本地化参数，这五项按 `forwarded` / `ignored` 降级，并在
+  `X-Search-Adapter-Degraded` 报码；`need_content=true` 时逐条抓正文（≤count 页、单页 1 MiB、总 2 MiB）
+- 上游 401/403 映射为 500 `upstream_authentication_error`，不会让调用方误以为自己的密钥失效
+- 能力清单：[`search-adapter/search-adapter-capabilities.json`](search-adapter/search-adapter-capabilities.json)；
+  说明与已知限制：[`search-adapter/search-adapter.md`](search-adapter/search-adapter.md)；
+  黑盒探针：[`scripts/search_adapter_conformance.sh`](scripts/search_adapter_conformance.sh)
 
 ### 视频生成 `POST /v1/videos/generations` + `GET /v1/videos/{id}`
 
