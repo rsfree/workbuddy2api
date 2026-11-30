@@ -43,7 +43,9 @@ import (
 
 const (
 	// searchAdapterVersion 适配面语义版本（响应头 X-Search-Adapter-Version）。
-	searchAdapterVersion = "1.0.0"
+	// 语义变更（错误归因、预算口径、降级码含义）属 minor，必须与
+	// search-adapter-capabilities.json 的 adapter_version 同步。
+	searchAdapterVersion = "1.1.0"
 	// searchAdapterProvider 上游身份（响应头 X-Search-Adapter-Provider）。
 	searchAdapterProvider = "workbuddy"
 
