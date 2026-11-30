@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
@@ -139,5 +140,44 @@ func TestEgressClientCacheEvicts(t *testing.T) {
 	c.egressClients.Range(func(_, _ any) bool { n++; return true })
 	if n > 2 {
 		t.Fatalf("出口缓存未淘汰: %d > 2", n)
+	}
+}
+
+// 出口专属 Transport 必须继承 dns_servers：生产请求全部走出口绑定，一旦
+// 这里退回裸 newDialer()，upstream.dns_servers 对全量请求失效（2026-11-29
+// 线上「配了 DNS 仍每请求 5s 解析超时」的根因）。
+func TestEgressDialerInheritsDNS(t *testing.T) {
+	c := New()
+	res := &net.Resolver{PreferGo: true}
+	dns := &net.Dialer{Resolver: res, Timeout: 3 * time.Second}
+	c.SetDNSDialer(dns)
+
+	// 绑定出口：必须同时带上 Resolver 与源地址。
+	ip := net.ParseIP("10.9.0.7")
+	d := c.egressDialer(egress.Binding{LocalIP: ip})
+	if d.Resolver != res {
+		t.Fatalf("egress dialer lost resolver: %#v", d.Resolver)
+	}
+	if d.LocalAddr == nil || !d.LocalAddr.(*net.TCPAddr).IP.Equal(ip) {
+		t.Fatalf("egress dialer lost local addr: %#v", d.LocalAddr)
+	}
+	// 复制而非就地改：共享的 dns 实例不能被打上 LocalAddr。
+	if dns.LocalAddr != nil {
+		t.Fatalf("shared dns dialer mutated: %#v", dns.LocalAddr)
+	}
+
+	// 未绑定出口的直连回落同样继承。
+	d2 := c.egressDialer(egress.Binding{})
+	if d2.Resolver != res {
+		t.Fatal("direct fallback lost resolver")
+	}
+	if d2.LocalAddr != nil {
+		t.Fatalf("direct fallback should not bind source: %#v", d2.LocalAddr)
+	}
+
+	// 未配置 dns_servers 时保持原行为（系统解析器）。
+	bare := New()
+	if bare.egressDialer(egress.Binding{}).Resolver != nil {
+		t.Fatal("unset dns_servers must keep system resolver")
 	}
 }

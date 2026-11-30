@@ -26,10 +26,18 @@ const (
 	// 层兜底（ResponseHeaderTimeout 只在请求写完后才计时），只能干等到
 	// HTTP.Client.Timeout(120s)。
 	tlsHandshakeTimeout = 10 * time.Second
-	// idleConnTimeout 空闲连接池保留时长。从 90s 收到 30s：WAF 风暴后上游
-	// NGI 常态性掐闲置连接，90s 池里的连接多半已死（kongjianguan 同款取值）；
-	// 复用侧仍有 15s keepalive 兜底识别。
-	idleConnTimeout = 30 * time.Second
+	// idleConnTimeout 空闲连接池保留时长。
+	//
+	// 取值依据（2026-11-29 实测，链路 30~80% 丢包环境）：对
+	// copilot.tencent.com 建连后空闲 45s 再发请求，复用成功（0.20s）；空闲 90s
+	// 再发，上游返回 RemoteDisconnected（NGI 已掐）。即上游容忍窗口在 45~90s
+	// 之间。原值 30s 落在窗口下沿：凡是间隔超过 30s 的请求都要重做
+	// DNS+TCP+TLS——丢包链路上一次握手实测 10.4s，这笔钱纯属白付。
+	//
+	// 取 60s：把可复用区间用满，同时留 30s 余量给上游的真实掐连接时点。
+	// 不再往 90s 推——那正是观测到的死线，且历史教训（WAF 风暴后 NGI 常态性
+	// 掐闲置连接）说明贴边取值会让池里囤一批已死连接，下个请求必失败一次。
+	idleConnTimeout = 60 * time.Second
 	// responseHeaderTimeout 聊天 SSE 首字节前（响应头）硬上限。从 120s 收到
 	// 60s：kongjianguan 笔记实录成功请求 TTFB 曾到 16s（慢模型冷启动），
 	// 60s ≈ 3.75× 观测最坏健康首包，留足慢冷启动余量；同时把半死连接场景的

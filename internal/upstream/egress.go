@@ -192,6 +192,31 @@ func (c *Client) evictEgress(r *egress.Resolver) {
 	}
 }
 
+// egressDialer 构造该出口使用的拨号器：继承 dns_servers（若已配置），再叠加
+// 源地址绑定。
+//
+// 为什么不能直接用 newDialer()：那是裸拨号器，Resolver 为 nil 即走系统解析器
+// （/etc/resolv.conf → 127.0.0.53）。生产环境所有请求都经出口绑定，一旦这里
+// 丢掉 Resolver，upstream.dns_servers 对全量请求形同虚设——2026-11-29 的实测
+// 现象正是「配了 DNS 却仍每请求 5s 解析超时」。
+//
+// net.Dialer 是值类型、可安全复制：复制一份只改 LocalAddr，不改动共享的
+// Resolver 与超时参数（SetDNSDialer 写入的实例会被所有出口共享，不能就地改）。
+func (c *Client) egressDialer(b egress.Binding) *net.Dialer {
+	base := c.dnsDialer.Load()
+	var d *net.Dialer
+	if base != nil {
+		cp := *base
+		d = &cp
+	} else {
+		d = newDialer()
+	}
+	if b.LocalIP != nil {
+		d.LocalAddr = &net.TCPAddr{IP: b.LocalIP}
+	}
+	return d
+}
+
 // newEgressTransport 构造该出口专属的 Transport。
 func (c *Client) newEgressTransport(b egress.Binding) *http.Transport {
 	tr := newTransport()
@@ -206,11 +231,16 @@ func (c *Client) newEgressTransport(b egress.Binding) *http.Transport {
 		// 是 ProxyFromEnvironment，环境里若配了 HTTP_PROXY，请求会先走代理，
 		// 源地址绑定被完全绕过，看起来"配了但没生效"。
 		tr.Proxy = nil
-		d := newDialer()
-		d.LocalAddr = &net.TCPAddr{IP: b.LocalIP}
+		d := c.egressDialer(b)
 		tr.DialContext = d.DialContext
 	default:
 		tr.Proxy = nil
+		// 直连分支同样要吃 dns_servers：这里是「出口策略启用但本账号未绑定」
+		// 的回落路径，仍然是生产请求的正常去向。
+		if c.dnsDialer.Load() != nil {
+			d := c.egressDialer(b)
+			tr.DialContext = d.DialContext
+		}
 	}
 	// ResponseHeaderTimeout 与主 Transport 保持同一个生效值（main 会按 config
 	// 覆盖 c.HeaderTimeout；此处新建的 Transport 需要自己接上，否则回到默认 60s）。

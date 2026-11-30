@@ -41,10 +41,15 @@ func NewDNSDialer(servers []string) *net.Dialer {
 }
 
 // SetDNSDialer 把拨号器换到已有的 http.Client 上（只覆盖 Transport.DialContext）。
+//
+// 同时保存到 c.dnsDialer：出口专属 Transport 是**按需**创建的（见
+// newEgressTransport），不在下面的固定三个 client 里，必须从这里继承才能
+// 让 dns_servers 对出口请求同样生效（否则生产全量请求都绕过了该配置）。
 func (c *Client) SetDNSDialer(d *net.Dialer) {
 	if d == nil {
 		return
 	}
+	c.dnsDialer.Store(d)
 	for _, cl := range []*http.Client{c.HTTP, c.ChatHTTP, c.ImageHTTP} {
 		if cl == nil {
 			continue

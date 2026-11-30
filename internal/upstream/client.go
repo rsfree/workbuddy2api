@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -883,6 +884,15 @@ type Client struct {
 
 	// egressWarnAt 出口告警节流时间戳（UnixNano）。
 	egressWarnAt atomic.Int64
+
+	// dnsDialer 出站解析拨号器（config upstream.dns_servers / WB2A_DNS 非空时
+	// 由 SetDNSDialer 写入，启动期一次，请求路径并发读）。
+	//
+	// 出口专属 Transport 必须继承它：newEgressTransport 若退回裸 newDialer()，
+	// 所有走出口绑定的请求都会绕过 dns_servers 回落系统解析器——配置看起来
+	// 生效（main 打印了日志），实际每一条出口请求都在用 /etc/resolv.conf，
+	// 2026-11-29 线上一半请求卡在 DNS 超时正是这个形态。
+	dnsDialer atomic.Pointer[net.Dialer]
 }
 
 // CreditObserver 余额查询观察者：每次**真实查到**余额后回调（uid + 余额绝对值）。
