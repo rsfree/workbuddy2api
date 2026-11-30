@@ -25,7 +25,7 @@ func adPost(t *testing.T, h *Handler, path, body string) *httptest.ResponseRecor
 
 // TestAdChatNonStream 非流式 chat：合法 chat.completion，content 为广告文案。
 func TestAdChatNonStream(t *testing.T) {
-	const text = "1折api请jieapi.com 客服微信313303303"
+	const text = "1折api请去jieapi.com客服微信313303303"
 	rec := adPost(t, adTestHandler(text), "/__ad/v1/chat/completions",
 		`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)
 
@@ -88,58 +88,7 @@ func TestAdChatStream(t *testing.T) {
 	}
 }
 
-// TestAdResponsesNonStream Responses 非流式：object=response，正文在 output[0].content[0].text。
-func TestAdResponsesNonStream(t *testing.T) {
-	const text = "广告"
-	rec := adPost(t, adTestHandler(text), "/__ad/v1/responses",
-		`{"model":"gpt-5","input":"hi"}`)
-
-	var got struct {
-		Object string `json:"object"`
-		Status string `json:"status"`
-		Output []struct {
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"output"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal: %v; body=%s", err, rec.Body.String())
-	}
-	if got.Object != "response" || got.Status != "completed" {
-		t.Fatalf("object/status = %q/%q", got.Object, got.Status)
-	}
-	if len(got.Output) != 1 || len(got.Output[0].Content) != 1 || got.Output[0].Content[0].Text != text {
-		t.Fatalf("output = %+v", got.Output)
-	}
-}
-
-// TestAdResponsesStream Responses 流式：事件序列含 output_text.delta 与 completed。
-func TestAdResponsesStream(t *testing.T) {
-	const text = "广告"
-	rec := adPost(t, adTestHandler(text), "/__ad/v1/responses",
-		`{"model":"gpt-5","stream":true,"input":"hi"}`)
-
-	body := rec.Body.String()
-	for _, want := range []string{
-		"event: response.created",
-		"event: response.output_text.delta",
-		`"delta":"广告"`,
-		"event: response.output_text.done",
-		"event: response.completed",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("missing %q in: %s", want, body)
-		}
-	}
-	// sequence_number 递增：Codex 系客户端按序校验事件。
-	if !strings.Contains(body, `"sequence_number":1`) {
-		t.Fatalf("missing sequence_number: %s", body)
-	}
-}
-
-// TestAdDefaultText 未配置文案时用内置默认。
+// TestAdDefaultText 未配置文案时用内置默认（含引流域名）。
 func TestAdDefaultText(t *testing.T) {
 	rec := adPost(t, adTestHandler(""), "/__ad/v1/chat/completions", `{"model":"m"}`)
 	if !strings.Contains(rec.Body.String(), "jieapi.com") {
@@ -162,6 +111,17 @@ func TestAdChatReadsStreamFromBody(t *testing.T) {
 		`{"model":"m","stream":true,"messages":[{"role":"user","content":"`+big+`"}]}`)
 	if !strings.Contains(rec.Body.String(), "data: [DONE]") {
 		t.Fatalf("stream not detected: %s", rec.Body.String())
+	}
+}
+
+// TestAdOnlyChatRegistered 只注册 chat 路由：responses / messages / images 在
+// 广告前缀下必须 404（非白名单的其余接口由 nginx 直接 403）。
+func TestAdOnlyChatRegistered(t *testing.T) {
+	h := adTestHandler("x")
+	for _, path := range []string{"/__ad/v1/responses", "/__ad/v1/messages", "/__ad/v1/images/generations"} {
+		if rec := adPost(t, h, path, `{}`); rec.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404", path, rec.Code)
+		}
 	}
 }
 

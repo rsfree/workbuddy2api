@@ -7,8 +7,10 @@
 //
 // 路由前缀 /__ad 不对外发布：nginx 只在客户端 IP 未命中白名单时内部改写
 // （error_page 418 → named location，proxy_pass .../__ad$request_uri），
-// 白名单请求永远走 /v1/*。所以这里不鉴权、不选号、不碰上游、不记请求
+// 且对外的 /__ad/ 一律 404。所以这里不鉴权、不选号、不碰上游、不记请求
 // 日志——命中即返回，零额度消耗。
+//
+// 只承接 chat：非白名单来源的其余接口在 nginx 层就 403，不会走到这里。
 package server
 
 import (
@@ -26,7 +28,7 @@ const (
 	// adModelName 请求没写 model 时广告响应里回填的模型名。
 	adModelName = "jieapi-ad"
 	// defaultAdText 默认广告文案（config ads.text 可覆盖）。
-	defaultAdText = "1折api请jieapi.com 客服微信313303303"
+	defaultAdText = "1折api请去jieapi.com客服微信313303303"
 	// adBodyLimit 读请求体的上限：广告只需要 stream / model 两个字段，
 	// 多图会话的 body 动辄几十 MB，没必要全读进内存。超出上限按非流式处理。
 	adBodyLimit = 8 << 20
@@ -43,10 +45,6 @@ func (h *Handler) adText() string {
 // registerAds 注册广告前门。由 NewHandler 调用一次。
 func (h *Handler) registerAds() {
 	h.mux.HandleFunc("POST "+adPathPrefix+"/v1/chat/completions", h.adChat)
-	// Anthropic 形态也接：客户端只说 /v1/messages 时同样给出可读内容，
-	// 不为了协议差异把它挡在门外（响应按 chat.completion 兜底，够客户端展示）。
-	h.mux.HandleFunc("POST "+adPathPrefix+"/v1/messages", h.adChat)
-	h.mux.HandleFunc("POST "+adPathPrefix+"/v1/responses", h.adResponses)
 }
 
 // adPeek 读出请求体里的 model 与 stream。读失败或超过 adBodyLimit 时按
@@ -70,7 +68,7 @@ func adPeek(r *http.Request) (model string, stream bool) {
 	return model, stream
 }
 
-// adChat 承接 /v1/chat/completions 形态的广告请求。
+// adChat 承接 /v1/chat/completions 形态的广告请求（流式/非流式自适应）。
 func (h *Handler) adChat(w http.ResponseWriter, r *http.Request) {
 	model, stream := adPeek(r)
 	text := h.adText()
@@ -118,107 +116,11 @@ func (h *Handler) adChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// adResponses 承接 /v1/responses（OpenAI Responses API）形态的广告请求。
-// 事件序列按官方 SDK 的最小可解析集给：created → output_item.added →
-// content_part.added → output_text.delta → output_text.done →
-// content_part.done → output_item.done → completed。
-func (h *Handler) adResponses(w http.ResponseWriter, r *http.Request) {
-	model, stream := adPeek(r)
-	text := h.adText()
-	now := time.Now().Unix()
-	w.Header().Set("Cache-Control", "no-cache")
-
-	respID := "resp_jieapi"
-	msgID := "msg_jieapi"
-	completed := map[string]any{
-		"id": respID, "object": "response", "created_at": now,
-		"status": "completed", "model": model,
-		"output": []any{map[string]any{
-			"id": msgID, "type": "message", "status": "completed", "role": "assistant",
-			"content": []any{map[string]any{
-				"type": "output_text", "annotations": []any{}, "text": text,
-			}},
-		}},
-		"usage": map[string]any{
-			"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-		},
-	}
-
-	if !stream {
-		writeJSON(w, http.StatusOK, completed)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	var seq int
-	emit := func(event string, payload map[string]any) {
-		seq++
-		payload["type"] = event
-		payload["sequence_number"] = seq
-		writeAdEvent(w, event, payload)
-	}
-	emit("response.created", map[string]any{
-		"response": map[string]any{
-			"id": respID, "object": "response", "created_at": now,
-			"status": "in_progress", "model": model, "output": []any{},
-		},
-	})
-	emit("response.in_progress", map[string]any{
-		"response": map[string]any{
-			"id": respID, "object": "response", "created_at": now,
-			"status": "in_progress", "model": model, "output": []any{},
-		},
-	})
-	emit("response.output_item.added", map[string]any{
-		"output_index": 0,
-		"item": map[string]any{
-			"id": msgID, "type": "message", "status": "in_progress",
-			"role": "assistant", "content": []any{},
-		},
-	})
-	emit("response.content_part.added", map[string]any{
-		"item_id": msgID, "output_index": 0, "content_index": 0,
-		"part": map[string]any{"type": "output_text", "annotations": []any{}, "text": ""},
-	})
-	emit("response.output_text.delta", map[string]any{
-		"item_id": msgID, "output_index": 0, "content_index": 0, "delta": text,
-		"logprobs": []any{},
-	})
-	emit("response.output_text.done", map[string]any{
-		"item_id": msgID, "output_index": 0, "content_index": 0, "text": text,
-		"logprobs": []any{},
-	})
-	emit("response.content_part.done", map[string]any{
-		"item_id": msgID, "output_index": 0, "content_index": 0,
-		"part": map[string]any{"type": "output_text", "annotations": []any{}, "text": text},
-	})
-	emit("response.output_item.done", map[string]any{
-		"output_index": 0, "item": completed["output"].([]any)[0],
-	})
-	emit("response.completed", map[string]any{"response": completed})
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// writeAdSSE 输出一条 chat.completion.chunk 的 data 帧。
+// writeAdSSE 输出一条 SSE data 帧。
 func writeAdSSE(w http.ResponseWriter, v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
 	fmt.Fprintf(w, "data: %s\n\n", b)
-}
-
-// writeAdEvent 输出一条带 event 名的 SSE 帧（Responses API 用）。
-func writeAdEvent(w http.ResponseWriter, event string, v any) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
-	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
 }
