@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/adlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/bridge"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
@@ -105,6 +106,10 @@ type Config struct {
 	// 空 = 内置默认（见 ads.go defaultAdText）。白名单请求永远走 /v1/*，
 	// 不受该字段影响；修改需重启进程生效。
 	AdText string
+
+	// Ads 非白名单广告命中记录器（面板「广告」标签页展示）。
+	// nil = 不记录（测试/裸用路径），命中照常返回广告。
+	Ads *adlog.Recorder
 }
 
 // ImagesConfig /v1/images/* 的运行参数（来自 config images 段）。

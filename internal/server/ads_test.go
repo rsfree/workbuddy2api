@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/adlog"
 )
 
 // adTestHandler 构造只带广告配置的最小 Handler：广告路径不碰池/上游，
@@ -130,5 +132,41 @@ func TestAdPathNotTraced(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/__ad/v1/chat/completions", io.NopCloser(strings.NewReader(`{}`)))
 	if (&Handler{}).tracedRequest(req) {
 		t.Fatal("ad path must not be traced")
+	}
+}
+
+// TestAdHitRecorded 命中广告时把来源 IP / UA / 模型 / 流式形态记进 adlog，
+// 供面板「广告」标签页展示。IP 取 nginx 传的 X-Real-IP。
+func TestAdHitRecorded(t *testing.T) {
+	rec := adlog.New(10)
+	h := NewHandler(Config{AdText: "x", Ads: rec})
+
+	req := httptest.NewRequest(http.MethodPost, "/__ad/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true}`))
+	req.Header.Set("X-Real-IP", "9.9.9.9")
+	req.Header.Set("User-Agent", "wb-test/1.0")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	s := rec.Snapshot()
+	if s.Total != 1 || len(s.Entries) != 1 {
+		t.Fatalf("snapshot = %+v", s)
+	}
+	e := s.Entries[0]
+	if e.IP != "9.9.9.9" || e.UA != "wb-test/1.0" || e.Model != "glm-5.2" || !e.Stream {
+		t.Fatalf("hit = %+v", e)
+	}
+}
+
+// TestAdHitFallsBackToRemoteAddr 没有 X-Real-IP 时回落 TCP 对端（剥端口）。
+func TestAdHitFallsBackToRemoteAddr(t *testing.T) {
+	rec := adlog.New(10)
+	h := NewHandler(Config{AdText: "x", Ads: rec})
+	req := httptest.NewRequest(http.MethodPost, "/__ad/v1/chat/completions", strings.NewReader(`{}`))
+	req.RemoteAddr = "203.0.113.7:54321"
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	s := rec.Snapshot()
+	if len(s.Entries) != 1 || s.Entries[0].IP != "203.0.113.7" {
+		t.Fatalf("entries = %+v", s.Entries)
 	}
 }

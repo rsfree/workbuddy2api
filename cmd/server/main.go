@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/adlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
@@ -365,6 +366,10 @@ func main() {
 	up.SetCreditObserver(creditHist.Observe)
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
+	// 非白名单广告命中记录器：进程内环形缓冲，面板「广告」标签页与网关
+	// 广告前门共用同一个实例（读写都在本进程，重启清零）。
+	adRec := adlog.New(adlog.DefaultCap)
+
 	pn := panel.New(panel.Config{
 		Pool:          p,
 		Usage:         rec,
@@ -404,6 +409,8 @@ func main() {
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
+		// 广告命中记录（与网关广告前门共用一个实例）。
+		Ads: adRec,
 	})
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
 	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
@@ -453,6 +460,8 @@ func main() {
 		},
 		// 非白名单来源的引流广告文案（/__ad 前门，见 internal/server/ads.go）。
 		AdText: cfg.Ads.Text,
+		// 广告命中记录（与面板共用一个实例）。
+		Ads: adRec,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

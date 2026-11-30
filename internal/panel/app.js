@@ -1707,7 +1707,7 @@ async function loadLogs() {
     // 只有归档关闭时才回落到内存指标，保证没有归档的部署仍能看到最近请求。
     const archiveOn = !!(metrics && metrics.archive && metrics.archive.enabled);
     const recent = archiveOn ? (requestRows.entries || []) : (metrics.recent || []);
-    renderRequestMetrics(metrics, recent);
+    if (reqTab === 'req') renderRequestMetrics(metrics, recent);
     const entries = (d.entries || []).filter(e => logCh === 'all' || e.ch === logCh);
     box.innerHTML = entries.length
       ? entries.map(e => {
@@ -1725,6 +1725,38 @@ async function loadLogs() {
       : (logCh === 'task' ? '任务' : logCh === 'chat' ? '对话' : '系统') + ' ' + entries.length + ' 行';
     renderCreditHistory(credit);
   } catch (e) { /* 概览已提示 */ }
+}
+
+/* ── 广告标签页（非白名单命中；数据来自网关进程内 adlog，重启清零）──
+   与「真实请求」互斥：request_logs 只收真实代理（广告不记请求日志），
+   ad_logs 只收广告命中，两个口径不重叠。 */
+let reqTab = 'req';
+$('reqTabs').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-tab]');
+  if (!b) return;
+  reqTab = b.dataset.tab;
+  document.querySelectorAll('#reqTabs .chip').forEach(c => c.classList.toggle('on', c === b));
+  applyReqTab();
+});
+function applyReqTab() {
+  const ad = reqTab === 'ad';
+  $('reqFilter').hidden = ad;
+  $('reqWrap').hidden = ad;
+  $('adWrap').hidden = !ad;
+  if (ad) loadAds();
+}
+async function loadAds() {
+  try {
+    const d = await api('ad_logs');
+    const rows = d.entries || [];
+    $('adBody').innerHTML = rows.length ? rows.map(e => {
+      const t = e.time ? new Date(e.time).toLocaleString('zh-CN', { hour12: false }) : '—';
+      return '<tr><td>' + esc(t) + '</td><td>' + esc(e.ip || '—') + '</td><td>' + esc(e.model || '—') +
+        '</td><td>' + (e.stream ? '流式' : '非流式') + '</td><td>' + esc(e.ua || '—') + '</td></tr>';
+    }).join('') : '<tr><td colspan="5" style="color:var(--ink-3)">暂无广告命中</td></tr>';
+    $('reqSummary').textContent = '今日广告 ' + (d.today || 0) + ' 次 · 累计 ' + (d.total || 0) + ' 次';
+    $('reqNote').textContent = '进程内记录，重启清零 · 非白名单只放行 chat';
+  } catch (e) { /* 轮询路径静默 */ }
 }
 
 function renderRequestMetrics(m, entries) {
@@ -2501,7 +2533,7 @@ if ($('btnCompClaimAll')) $('btnCompClaimAll').onclick = async () => {
 /* ── 轮询 ─────────────────────────────────────────────────────────── */
 function refreshVisible() {
   if (view === 'accounts') { loadOverview(true); renderCachedCompensation(); }
-  else if (view === 'logs') loadLogs();
+  else if (view === 'logs') { loadLogs(); if (reqTab === 'ad') loadAds(); }
   else if (view === 'taskscenter') reattachQueueView();
 }
 function start() {

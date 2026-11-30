@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/adlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
@@ -103,6 +104,10 @@ type Config struct {
 	// EgressLeaseFile 出口租约落盘路径。登录成功时把「本次登录用的源 IP」
 	// 写成该 uid 的租约，重启后由 main 读回 —— 保证「登录 IP = 使用 IP」不回退。
 	EgressLeaseFile string
+
+	// Ads 非白名单广告命中记录器（「日志」页的广告标签页数据源）。
+	// nil = 该标签页返回空集（测试/未接线部署）。
+	Ads *adlog.Recorder
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -297,6 +302,9 @@ func (p *Panel) routes() {
 	// 成长资产巡检（签到活动状态 + 能量余额，只读、按需拉取）：overview 是热路径，
 	// 这两个数据每号要各打一次上游，只能放在独立端点上，前端卡片打开时才查。
 	p.mux.HandleFunc("GET /panel/api/growth_assets", p.withAuth(p.growthAssets))
+	// 非白名单广告命中（「日志」页广告标签页）：数据来自网关进程内的
+	// adlog.Recorder，重启清零，与 request_logs 的内存部分同语义。
+	p.mux.HandleFunc("GET /panel/api/ad_logs", p.withAuth(p.adLogs))
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
@@ -423,8 +431,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 终止了会话、refresh 换不回来，只能重新登录）。与 disabled 交叉——标签
 		// 描述「观测到死凭证」，禁用描述「已退出选号」，两者通常同时成立但语义不同，
 		// 所以单独给一个计数而不是塞进 disabled 的子集（banned 那种）。
-		"session_dead":   sessionDead,
-		"paused":         paused,
+		"session_dead": sessionDead,
+		"paused":       paused,
 		// risk_breaker 上游风控熔断状态（11140 成批处置的止损开关）。
 		// tripped=true 时三条自动化通路（成长队列 / 任务清扫 / 新任务即时执行）
 		// 都会跳过。必须透出，否则运维看到「任务不动」会去查账号、查配置，

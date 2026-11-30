@@ -1949,6 +1949,10 @@ button.xs.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--b
       <div class="box">
         <header>
           <h3>请求记录 <span class="hint">来源 IP 取 X-Forwarded-For 首段（无代理头回落 TCP 对端）；→ 后的出口 IP 是本次实际绑定的源地址，<code>direct</code> 表示没走专属出口</span></h3>
+          <span class="chips" id="reqTabs">
+            <button class="xs chip on" data-tab="req">真实请求</button>
+            <button class="xs chip" data-tab="ad">广告</button>
+          </span>
           <span class="grow"></span>
           <span class="note" id="reqSummary">—</span>
           <span class="note" id="reqNote">—</span>
@@ -1972,7 +1976,7 @@ button.xs.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--b
           <span class="note" id="reqCount">—</span>
           <button class="xs" id="btnReqReload">重新读取</button>
         </div>
-        <div class="tbl-wrap req-wrap">
+        <div class="tbl-wrap req-wrap" id="reqWrap">
           <table class="acc req">
             <thead><tr>
               <th scope="col">时间</th><th scope="col">结果</th><th scope="col">模型</th><th scope="col">账号</th>
@@ -1980,6 +1984,15 @@ button.xs.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--b
               <th scope="col" class="num">耗时</th><th scope="col" class="num">Token</th><th scope="col" class="num">积分</th><th scope="col">请求 ID</th>
             </tr></thead>
             <tbody id="reqBody"></tbody>
+          </table>
+        </div>
+        <div class="tbl-wrap req-wrap" id="adWrap" hidden>
+          <table class="acc req">
+            <thead><tr>
+              <th scope="col">时间</th><th scope="col">来源 IP</th><th scope="col">模型</th>
+              <th scope="col">形态</th><th scope="col">User-Agent</th>
+            </tr></thead>
+            <tbody id="adBody"></tbody>
           </table>
         </div>
       </div>

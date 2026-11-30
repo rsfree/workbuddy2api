@@ -17,9 +17,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/adlog"
 )
 
 const (
@@ -71,6 +74,20 @@ func adPeek(r *http.Request) (model string, stream bool) {
 // adChat 承接 /v1/chat/completions 形态的广告请求（流式/非流式自适应）。
 func (h *Handler) adChat(w http.ResponseWriter, r *http.Request) {
 	model, stream := adPeek(r)
+	// 面板「广告」标签页的数据源：记来源 IP（nginx 传的 X-Real-IP 优先）、
+	// UA、请求模型与流式形态。记录本身不阻塞响应，环形缓冲固定容量。
+	if h.cfg.Ads != nil {
+		ip := strings.TrimSpace(strings.Split(r.Header.Get("X-Real-IP"), ",")[0])
+		if ip == "" {
+			ip = r.RemoteAddr
+			if host, _, err := net.SplitHostPort(ip); err == nil {
+				ip = host
+			}
+		}
+		h.cfg.Ads.Record(adlog.Hit{
+			IP: ip, UA: r.UserAgent(), Model: model, Stream: stream,
+		})
+	}
 	text := h.adText()
 	now := time.Now().Unix()
 	w.Header().Set("Cache-Control", "no-cache")
