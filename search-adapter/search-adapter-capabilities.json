@@ -1,8 +1,8 @@
 {
   "contract": "deepseek-search-fetch",
   "contract_version": "2026-11",
-  "adapter_version": "1.0.0",
-  "generated_at": "2026-11-27T17:12:36Z",
+  "adapter_version": "1.1.0",
+  "generated_at": "2026-11-30T03:43:43Z",
   "operations": {
     "search": {
       "provider": "workbuddy",
@@ -41,7 +41,7 @@
       },
       "need_content": {
         "support": "structured",
-        "detail": "逐条调用上游 /agenttool/v1/webfetch 有界补全：页数 <= count，单页 1 MiB，总量 2 MiB，与检索共用 30s 预算；补不到的条目 content 留空并报 content_unavailable"
+        "detail": "逐条调用上游 /agenttool/v1/webfetch 有界补全：页数 <= count，单页 1 MiB，总量 2 MiB；与检索共用 30s 总预算，单次上游调用 20s。补不到的条目 content 留空并报 content_unavailable"
       },
       "score": {
         "source": "unknown",
@@ -93,13 +93,13 @@
     "invalid_api_key",
     "fetch_forbidden",
     "fetch_private_address",
+    "fetch_not_found",
     "fetch_no_content",
+    "fetch_unavailable",
     "fetch_content_too_large",
     "body_read_timeout",
     "request_too_large",
-    "rate_limit_error",
     "upstream_rate_limit",
-    "provider_not_configured",
     "upstream_authentication_error",
     "upstream_billing_error",
     "upstream_request_rejected",
@@ -110,17 +110,20 @@
     "deadline_exceeded"
   ],
   "notes": [
-    "query 长度按 Unicode 码位判定；契约允许 1 个字符，但上游 schema 要求 >= 2，适配层提前以 400 拒绝，避免把合法的单字查询误报成 5xx。",
+    "query 长度按 Unicode 码位判定；契约允许 1 个字符，但上游 schema 要求 >= 2，适配层提前以 400 拒绝，避免把合法的单字查询误报成 5xx。这是本部署唯一的 rejected 级降级，未在注册表内新造码。",
     "上游只有一个 700–1024 字的长摘录字段：summary 取原文，snippet 按句子边界截到 200 字内（截断补省略号），因此不再产生 summary_fallback。",
     "上游 401/403 一律映射为 500 upstream_authentication_error，绝不透传为北向 401/403；错误 message 固定文案，不回贴上游原文。",
     "上游 402/14018 映射为 500 upstream_billing_error（本部署不声明北向余额语义）。",
-    "重试以「换号」形式发生（max_rotate 默认 3），不做同号退避重试；无 408/429/5xx 的重试预算。",
+    "重试以「换号」形式发生（max_rotate 默认 3），不做同号退避重试；可能计费的检索请求没有幂等保证，因此不盲目重试。",
     "rerank_score 恒为 0：0 同时表示未知与最低，禁止跨 provider 比较；结果保持上游顺序。",
     "date 恒为 null，authority 恒为 -1，site_name 仅在上游给出站点显示名时使用（不拿 hostname 冒充），site_icon 仅在上游给出 favicon 时使用。",
-    "Fetch 的 SSRF 防护分两层：本层拦截字面私网 IP 与非 80/443 端口；DNS 解析与重定向逐跳校验由上游服务端负责，本层未独立验证其覆盖度。",
+    "Fetch 的 SSRF 防护分两层：本层拦截字面私网 IP 与非 80/443 端口（返回 403）；DNS 解析与重定向逐跳校验由上游服务端负责，本层未独立验证其覆盖度，故不声明 ssrf_guard。",
     "Fetch 的 max_redirects 记为 0 表示本层不跟随重定向；实际跳转由上游处理，跳数上限不可观测。",
+    "Fetch 的错误按目标侧与上游侧分开：目标 404 → 404 fetch_not_found；DNS/连接层失败 → 404 fetch_unavailable（可重试）；上游服务 5xx 仍为 500。",
+    "上游 2xx 但响应体无法解析 → 500 upstream_invalid_response；不得归到 upstream_network_error（后者会让运维误查链路）。",
+    "超时按两层归因：单次上游调用超 20s → 504 upstream_timeout；总预算 30s 耗尽 → 504 deadline_exceeded。",
     "去重键按 wire-contract §8 规范化（scheme/host 小写、去尾点、path 去尾斜杠、丢弃 utm_*/gclid/fbclid、参数排序），返回首次出现的原始 URL。",
-    "Fetch 的 SSRF 防护分两层：本层只拦字面私网 IP 与非 80/443 端口（schema 无对应枚举，故不填 ssrf_guard）；DNS 解析与重定向逐跳校验由上游负责，未独立验证。",
-    "Fetch 的 title 优先用上游值；当上游把站点名当标题（<=8 字）或标题为空，且正文开头 20 行内有更长的一级标题时，改用该 H1（页面自身标题，不臆造）。"
+    "Fetch 的 title 优先用上游值；当上游把站点名当标题（<=8 字）或标题为空，且正文开头 20 行内有更长的一级标题时，改用该 H1（页面自身标题，不臆造）。",
+    "本部署未实现适配器自身限流（rate_limit_error）与 provider_not_configured：provider 在编译期固定，上游选择由账号池负责。"
   ]
 }

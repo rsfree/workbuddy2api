@@ -732,17 +732,22 @@ func appendPanelExtraModels(out []map[string]any, extras []livecfg.ExtraModel) [
 
 // panelToolEntries 搜索与网页抓取不是聊天模型，但同样是可调用能力；
 // 用独立 type 透出，前端据此生成正确的调试请求，而不是伪装成 chat model。
+//
+// 搜索只暴露 DeepSeek 契约入口 /v1/tools/search：那是适配面的规范路径
+// （形状/类型/降级码/错误码都以契约为准）。/v1/search/messages 作为
+// Anthropic Messages 兼容层继续保留在路由上，但它不是产品目录里的能力声明——
+// 两者形状不同，放进同一目录会让客户端按错的 schema 发请求。
 func panelToolEntries() []map[string]any {
 	return []map[string]any{
 		{
 			"id": "workbuddy:web-search", "name": "联网搜索", "type": "search",
-			"description": "调用 WorkBuddy 搜索工具，返回 Anthropic Messages 兼容结果",
-			"tags":        []string{"搜索", "工具"}, "endpoint": "/v1/search/messages",
+			"description": "调用 WorkBuddy 搜索工具；DeepSeek Search 契约（POST /v1/tools/search）",
+			"tags":        []string{"搜索", "工具"}, "endpoint": "/v1/tools/search",
 		},
 		{
 			"id": "workbuddy:web-fetch", "name": "网页抓取", "type": "fetch",
-			"description": "抓取指定网页并返回标题与 Markdown 正文",
-			"tags":        []string{"网页", "抓取", "工具"}, "endpoint": "/v1/fetch",
+			"description": "抓取指定网页并返回标题与 Markdown 正文；DeepSeek Fetch 契约（POST /v1/tools/fetch）",
+			"tags":        []string{"网页", "抓取", "工具"}, "endpoint": "/v1/tools/fetch",
 		},
 	}
 }

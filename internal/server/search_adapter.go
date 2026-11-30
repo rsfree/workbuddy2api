@@ -10,12 +10,12 @@
 // /v1/fetch 是本项目自定义形态，两者出口字段都不符合 DeepSeek 契约；
 // 新入口不改变它们的行为，只新增两个规范路径。
 //
-// 能力声明（唯一权威：docs/search-adapter-capabilities.json）：
+// 能力声明（唯一权威：search-adapter/search-adapter-capabilities.json）：
 //   - WorkBuddy 上游搜索只有 {query,type,max_results}，没有域名/语言/日期/
 //     本地化/原始问题的结构化参数，因此这五项一律 forwarded/ignored 并报码；
-//   - 结果没有长摘要、日期与相关性分数：summary 回退 snippet 并报
-//     summary_fallback，date=null，rerank_score=0（0 同时表示未知与最低），
-//     authority=-1。
+//   - 上游只给一个 700–1024 字的长摘录：summary 取原文，snippet 按句子边界
+//     截到 200 字内，因此不产生 summary_fallback；date=null，rerank_score=0
+//     （0 同时表示未知与最低），authority=-1。
 package server
 
 import (
@@ -51,6 +51,10 @@ const (
 	searchAdapterBodyLimit = 8 << 10
 	// searchAdapterTotalBudget 单请求总预算：检索 + 正文补全共用。
 	searchAdapterTotalBudget = 30 * time.Second
+	// searchAdapterCallBudget 单次上游检索调用的硬上限（wire-contract §7）。
+	// 与总预算分开：单次超时是 upstream_timeout，总预算耗尽是 deadline_exceeded，
+	// 两者归因不同——合成一个 30s 会把「这一次调慢」误报成「整个请求没时间了」。
+	searchAdapterCallBudget = 20 * time.Second
 	// searchAdapterPageBudget 单页正文补全上限。
 	searchAdapterPageBudget = 10 * time.Second
 	// searchAdapterPageMaxBytes 单页正文上限，超出该页正文置空。
@@ -611,6 +615,21 @@ func (h *Handler) writeAdapterFailure(w http.ResponseWriter, fail *searchFailure
 	writeAdapterError(w, status, code, msg)
 }
 
+// adapterTotalBudgetExhausted 判定失败是否由「整个请求的总预算」耗尽引起。
+//
+// 只有父 ctx 已到期才算总预算耗尽；子 ctx（单次调用 20s）到期时父 ctx 仍活着，
+// 那是 upstream_timeout。两者在 HTTP 上都是 504，但 code 不同，监控据此区分
+// 「上游变慢」与「请求太重/补全太多」。
+func adapterTotalBudgetExhausted(fail *searchFailure, ctx context.Context) bool {
+	if fail == nil {
+		return false
+	}
+	if !errors.Is(fail.err, context.DeadlineExceeded) && !os.IsTimeout(fail.err) {
+		return false
+	}
+	return errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
 func mapAdapterFailure(fail *searchFailure, op string) (int, string, string) {
 	if fail == nil {
 		return http.StatusInternalServerError, "upstream_service_error", op + " upstream is temporarily unavailable"
@@ -621,10 +640,22 @@ func mapAdapterFailure(fail *searchFailure, op string) (int, string, string) {
 	if fail.err != nil && (errors.Is(fail.err, context.DeadlineExceeded) || os.IsTimeout(fail.err)) {
 		return http.StatusGatewayTimeout, "upstream_timeout", op + " upstream timed out"
 	}
+	// 畸形响应（2xx 但 body 不是合法信封）：上游实现问题，不是链路问题。
+	// 必须与连接层失败分开，否则运维会去查网络（wire-contract §6.2）。
+	if errors.Is(fail.err, upstream.ErrMalformedResponse) {
+		return http.StatusInternalServerError, "upstream_invalid_response", op + " upstream returned an invalid response"
+	}
 	// 上游 401/403：部署方凭据/权限问题。Classify 对裸 401 会落到 ErrClient，
 	// 若只按 Kind 映射会被误报成「请求被拒」，故先按状态码收口。
 	if fail.status == http.StatusUnauthorized || fail.status == http.StatusForbidden {
 		return http.StatusInternalServerError, "upstream_authentication_error", op + " upstream authentication failed"
+	}
+	// Fetch 的目标侧错误有独立码（wire-contract §6.2）：目标 404 与连接失败都
+	// 属于「这一页取不到」，不是上游服务故障。Search 没有这层语义，不套用。
+	if op == "fetch" {
+		if fail.status == http.StatusNotFound || fail.kind == upstream.ErrNotFound {
+			return http.StatusNotFound, "fetch_not_found", "the target page was not found"
+		}
 	}
 	switch fail.kind {
 	case upstream.ErrSoftRate:
@@ -641,6 +672,11 @@ func mapAdapterFailure(fail *searchFailure, op string) (int, string, string) {
 		return http.StatusBadRequest, "invalid_request_error", "request blocked by upstream content policy"
 	case upstream.ErrNone:
 		if fail.err != nil {
+			if op == "fetch" {
+				// DNS 失败 / 连接被拒 / 读体中断：契约把 Fetch 的连接层失败归到
+				// 404 fetch_unavailable（可重试），与「上游服务挂了」区分开。
+				return http.StatusNotFound, "fetch_unavailable", "the target page could not be retrieved"
+			}
 			return http.StatusInternalServerError, "upstream_network_error", op + " upstream connection failed"
 		}
 		return http.StatusInternalServerError, "upstream_service_error", "no upstream account is currently available"
@@ -709,8 +745,17 @@ func (h *Handler) searchToolsSearch(w http.ResponseWriter, r *http.Request) {
 	if maxResults > upstream.SearchMaxResultsCap {
 		maxResults = upstream.SearchMaxResultsCap
 	}
-	out, fail := h.runSearch(ctx, req.query, maxResults, meta)
+	// 检索单独限 20s：单次调用超时与总预算耗尽必须是两个码。
+	callCtx, callCancel := context.WithTimeout(ctx, searchAdapterCallBudget)
+	out, fail := h.runSearch(callCtx, req.query, maxResults, meta)
+	callCancel()
 	if fail != nil {
+		// 超时归因：父 ctx（30s）已到期 = 整个请求没预算了（deadline_exceeded）；
+		// 只有子 ctx（20s）到期 = 这一次上游调用慢（upstream_timeout）。
+		if adapterTotalBudgetExhausted(fail, ctx) {
+			writeAdapterError(w, http.StatusGatewayTimeout, "deadline_exceeded", "the request exceeded the total time budget")
+			return
+		}
 		h.writeAdapterFailure(w, fail, "search")
 		return
 	}

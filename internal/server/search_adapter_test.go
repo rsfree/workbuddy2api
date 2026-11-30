@@ -4,12 +4,15 @@ package server
 // 上游用 httptest 假服务，只断言 HTTP 行为，不绑实现细节。
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -501,5 +504,79 @@ func TestFetchAdapterTitleFallback(t *testing.T) {
 		if got := pickAdapterTitle(c.upstreamTitle, c.content); got != c.want {
 			t.Errorf("%s: got %q want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// P4：上游 2xx 但 body 不是合法信封 → 500 upstream_invalid_response。
+// 这条路径此前与连接层失败共用裸 error，被误报成 upstream_network_error，
+// 把「上游实现变更」误导成「网络问题」。
+func TestSearchAdapterMalformedResponse(t *testing.T) {
+	up := newSearchUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{not json`))
+	})
+	h := adapterTestHandler(t, up, "")
+	rec := adapterPost(t, h, "/v1/tools/search", `{"query":"x y"}`, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code=%d want 500 body=%s", rec.Code, rec.Body)
+	}
+	m := decodeAdapterJSON(t, rec)
+	if got := m["error"].(map[string]any)["code"]; got != "upstream_invalid_response" {
+		t.Fatalf("code=%v want upstream_invalid_response", got)
+	}
+	assertAdapterErrorShape(t, rec)
+}
+
+// Fetch 的目标侧错误有独立码：目标 404 不是上游服务故障。
+func TestFetchAdapterTargetNotFound(t *testing.T) {
+	up := newSearchUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"msg":"page not found"}`))
+	})
+	h := adapterTestHandler(t, up, "")
+	rec := adapterPost(t, h, "/v1/tools/fetch", `{"url":"https://missing.example/"}`, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code=%d want 404 body=%s", rec.Code, rec.Body)
+	}
+	m := decodeAdapterJSON(t, rec)
+	if got := m["error"].(map[string]any)["code"]; got != "fetch_not_found" {
+		t.Fatalf("code=%v want fetch_not_found", got)
+	}
+}
+
+// Fetch 的连接层失败 → 404 fetch_unavailable（可重试），不是 500。
+func TestFetchAdapterUnavailable(t *testing.T) {
+	// 127.0.0.1:1 是稳定拒绝的连接目标：不依赖外部网络。
+	dead := "http://127.0.0.1:1"
+	up := &upstream.Client{HTTP: http.DefaultClient, ChatBaseCN: dead, BillingBaseCN: dead}
+	h := adapterTestHandler(t, up, "")
+	rec := adapterPost(t, h, "/v1/tools/fetch", `{"url":"https://example.com/"}`, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code=%d want 404 body=%s", rec.Code, rec.Body)
+	}
+	m := decodeAdapterJSON(t, rec)
+	if got := m["error"].(map[string]any)["code"]; got != "fetch_unavailable" {
+		t.Fatalf("code=%v want fetch_unavailable", got)
+	}
+}
+
+// 超时归因：父预算到期才是 deadline_exceeded；单次调用超时是 upstream_timeout。
+func TestAdapterTimeoutAttribution(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	live, cancelLive := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelLive()
+
+	timeoutFail := &searchFailure{status: http.StatusServiceUnavailable, err: context.DeadlineExceeded}
+	if !adapterTotalBudgetExhausted(timeoutFail, expired) {
+		t.Fatal("父 ctx 已到期时应判定为总预算耗尽")
+	}
+	if adapterTotalBudgetExhausted(timeoutFail, live) {
+		t.Fatal("父 ctx 仍活着时不得判定为总预算耗尽（那是单次 upstream_timeout）")
+	}
+	if adapterTotalBudgetExhausted(&searchFailure{err: errors.New("dial failed")}, expired) {
+		t.Fatal("非超时错误不得判定为预算耗尽")
+	}
+	if adapterTotalBudgetExhausted(nil, expired) {
+		t.Fatal("nil failure 不得判定为预算耗尽")
 	}
 }

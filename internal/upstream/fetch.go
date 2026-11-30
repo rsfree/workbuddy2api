@@ -141,7 +141,8 @@ func (c *Client) doFetch(a *auth.Auth, req *http.Request) (*FetchOutcome, error)
 		FetchOutcome
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+		return nil, fmt.Errorf("%w: fetch decode: %v (body: %s)",
+			ErrMalformedResponse, err, truncate(string(raw), 120))
 	}
 	if parsed.Code != 0 {
 		kind := Classify(resp.StatusCode, parsed.Msg)

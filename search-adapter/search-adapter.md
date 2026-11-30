@@ -19,6 +19,10 @@ DeepSeek 官方契约（2026-11）为准；能力清单见
 四条路径共用同一套选号 / 在途租约 / token 刷新 / 错误冷却（`rotateAgentTool`），
 北向密钥沿用网关的 `api_key`。
 
+面板的工具目录（`panelToolEntries`）只暴露两个**契约入口**：`/v1/tools/search`
+与 `/v1/tools/fetch`。旧入口属于兼容层，不再出现在能力目录里——否则客户端会按
+错的 schema（Anthropic tools vs `{query,count}`）发请求。
+
 ## 能力与降级
 
 WorkBuddy 上游的搜索请求体只有 `{query, type:"text2text", max_results}`，**没有**域名、
@@ -62,9 +66,13 @@ WorkBuddy 上游的搜索请求体只有 `{query, type:"text2text", max_results}
 | 402 / 14018 | **500** `upstream_billing_error`（不声明北向余额语义） |
 | 429 | 429 `upstream_rate_limit` + `Retry-After`（整数秒，上限 300） |
 | 5xx / 队列满 | 500 `upstream_service_error` |
-| 连接层失败 | 500 `upstream_network_error` |
-| 超时 | 504 `upstream_timeout` |
+| 2xx 但响应体无法解析 | 500 `upstream_invalid_response`（不归到网络错误） |
+| 连接层失败（Search） | 500 `upstream_network_error` |
+| 超时（单次上游 20s） | 504 `upstream_timeout` |
+| 总预算耗尽（30s） | 504 `deadline_exceeded` |
 | 其他 4xx | 500 `upstream_request_rejected` |
+| Fetch 目标 404 | 404 `fetch_not_found` |
+| Fetch 连接层失败 | 404 `fetch_unavailable`（可重试） |
 | Fetch 空正文 | 404 `fetch_no_content` |
 | Fetch 正文 > 1 MiB | 404 `fetch_content_too_large` |
 | Fetch 字面私网 IP | 403 `fetch_private_address` |
@@ -78,8 +86,8 @@ message 为固定文案，不回贴上游原文。
 | 项 | 值 |
 |---|---|
 | 请求体 | 8 KiB（超出 413） |
-| 单次上游检索 | 20 s |
-| 单请求总预算 | 30 s（检索 + 正文补全共用） |
+| 单次上游调用 | 20 s（超出 504 `upstream_timeout`） |
+| 单请求总预算 | 30 s（检索 + 正文补全共用；耗尽 504 `deadline_exceeded`） |
 | 补全页数 | ≤ `count`（≤ 10） |
 | 单页正文 | 1 MiB（超出该页正文置空） |
 | 单响应正文总量 | 2 MiB（超出从末位裁剪，报 `content_truncated`） |

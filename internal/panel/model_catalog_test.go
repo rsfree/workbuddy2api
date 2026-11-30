@@ -34,8 +34,8 @@ func TestPanelCatalogMediaAndToolEntries(t *testing.T) {
 	}
 
 	tools := panelToolEntries()
-	if len(tools) != 2 || tools[0]["type"] != "search" || tools[0]["endpoint"] != "/v1/search/messages" ||
-		tools[1]["type"] != "fetch" || tools[1]["endpoint"] != "/v1/fetch" {
+	if len(tools) != 2 || tools[0]["type"] != "search" || tools[0]["endpoint"] != "/v1/tools/search" ||
+		tools[1]["type"] != "fetch" || tools[1]["endpoint"] != "/v1/tools/fetch" {
 		t.Fatalf("tool entries=%+v", tools)
 	}
 }

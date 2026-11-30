@@ -183,7 +183,8 @@ func (c *Client) doSearch(a *auth.Auth, req *http.Request) (*SearchOutcome, erro
 		SearchOutcome
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+		return nil, fmt.Errorf("%w: search decode: %v (body: %s)",
+			ErrMalformedResponse, err, truncate(string(raw), 120))
 	}
 	if parsed.Code != 0 {
 		kind := Classify(resp.StatusCode, parsed.Msg)

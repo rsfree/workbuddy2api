@@ -1535,14 +1535,28 @@ function mdDebugTemplate(m) {
   if (type === 'video') return { method: 'POST', endpoint: m.endpoint || '/v1/videos/generations', payload: {
     model: bare, prompt: '一只橘猫在阳光下伸懒腰', seconds: 6, watermark: false
   } };
-  if (type === 'search') return { method: 'POST', endpoint: m.endpoint || '/v1/search/messages', payload: {
-    model: 'web-search', max_tokens: 256,
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'WorkBuddy' }] }]
-  } };
-  if (type === 'fetch') return { method: 'POST', endpoint: m.endpoint || '/v1/fetch', payload: {
-    url: 'https://example.com', prompt: '提取页面标题与正文要点'
-  } };
+  if (type === 'search') {
+    const ep = m.endpoint || '/v1/tools/search';
+    // 标准契约入口（DeepSeek Search）用 {query,count}；仅兼容旧条目时才发
+    // Anthropic Messages 形态——两种 schema 不能混用，否则调试面板自己演示错用法。
+    if (ep.indexOf('/v1/tools/') === 0) return { method: 'POST', endpoint: ep, payload: {
+      query: 'WorkBuddy', count: 5
+    } };
+    return { method: 'POST', endpoint: ep, payload: {
+      model: 'web-search', max_tokens: 256,
+      tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'WorkBuddy' }] }]
+    } };
+  }
+  if (type === 'fetch') {
+    const ep = m.endpoint || '/v1/tools/fetch';
+    if (ep.indexOf('/v1/tools/') === 0) return { method: 'POST', endpoint: ep, payload: {
+      url: 'https://example.com'
+    } };
+    return { method: 'POST', endpoint: ep, payload: {
+      url: 'https://example.com', prompt: '提取页面标题与正文要点'
+    } };
+  }
   return { method: 'POST', endpoint: (m && m.endpoint) || '/v1/chat/completions', payload: {
     model: id, messages: [{ role: 'user', content: '请只回复 OK' }], stream: false, max_tokens: 32
   } };

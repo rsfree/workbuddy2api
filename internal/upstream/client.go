@@ -113,6 +113,16 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
 }
 
+// ErrMalformedResponse 上游返回了无法按信封解析的响应（HTTP 2xx 但 body 不是
+// 合法 JSON，或成功路径缺必需结构）。
+//
+// 为什么需要独立哨兵：这类失败此前是裸 fmt.Errorf，与「连接层失败」在出口处
+// 无法区分，北向适配面只能笼统回 500 upstream_network_error——把「上游实现
+// 变更/注入的畸形响应」误报成「网络问题」，运维会去查链路而不是查上游。
+// 契约要求畸形响应固定 500 upstream_invalid_response（wire-contract §6.2），
+// 故用哨兵打通归因；既有出口仍按普通 error 处理，语义不变。
+var ErrMalformedResponse = errors.New("upstream returned a malformed response")
+
 // hardMarkers 余额不足关键词（小写比较 + 中文原文比较双通道）。
 var hardMarkers = []string{
 	"insufficient credit", "no credit", "credit exhausted", "credits exhausted", "out of credit",
