@@ -100,6 +100,11 @@ type Config struct {
 	// 为什么用指针而不是零值：false/0 是合法配置（关闭、不限），需要区分
 	// 「没配置」与「显式关掉」。
 	Images *ImagesConfig
+
+	// AdText 非白名单来源（nginx 改写到 /__ad 前门）返回的引流广告文案。
+	// 空 = 内置默认（见 ads.go defaultAdText）。白名单请求永远走 /v1/*，
+	// 不受该字段影响；修改需重启进程生效。
+	AdText string
 }
 
 // ImagesConfig /v1/images/* 的运行参数（来自 config images 段）。
@@ -269,6 +274,9 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	// 非白名单来源的引流广告前门（/__ad/*，见 ads.go）。nginx 按 IP 白名单
+	// 内部改写过来：不鉴权、不选号、不触上游，命中即返回固定文案。
+	h.registerAds()
 	if cfg.Panel != nil {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
 	}

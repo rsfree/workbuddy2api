@@ -451,6 +451,8 @@ func main() {
 			FetchSourceIP: cfg.Images.FetchSourceIP,
 			ListInModels:  cfg.Images.ListInModels,
 		},
+		// 非白名单来源的引流广告文案（/__ad 前门，见 internal/server/ads.go）。
+		AdText: cfg.Ads.Text,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

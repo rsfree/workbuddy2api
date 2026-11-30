@@ -183,6 +183,16 @@ type Config struct {
 		ListInModels bool `json:"list_in_models"`
 	} `json:"images"`
 
+	Ads struct {
+		// Text 非白名单来源的引流广告文案；空 = 内置默认
+		// "1折api请jieapi.com 客服微信313303303"。
+		//
+		// 白名单由 nginx（geo + error_page 418 → /__ad$request_uri）判定，
+		// 网关自身不认 IP：命中广告前门的请求不鉴权、不选号、不触上游、
+		// 不记请求日志，零额度消耗。改文案需重启进程。
+		Text string `json:"text"`
+	} `json:"ads"`
+
 	Egress struct {
 		// Mode 出口策略：direct（默认，直连）| local（本机多 IP，按身份 hash 分配）
 		// | static（共用静态代理）| pool-keyed（代理池·用户名即键）
