@@ -438,6 +438,11 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 都会跳过。必须透出，否则运维看到「任务不动」会去查账号、查配置，
 		// 而真实原因是熔断在挡 —— 那种排查成本比故障本身还高。
 		"risk_breaker":   p.cfg.Pool.RiskState(time.Now()),
+		// upstream_codes 上游业务码 / HTTP 4xx 累计（按次数降序）。
+		// 用途是**看跳变**：上游改判定规则时（新增校验码、某码从放行改拒绝、
+		// 11128 通道校验突然放量），这里是第一现场。平时恒为 0 的码一旦冒头，
+		// 说明该去对齐那一层了 —— 不要再等"一批号掉光"才发现。
+		"upstream_codes": p.cfg.Upstream.BusinessCodeStats(),
 		"in_flight_full": inFlightFull,
 		"accounts":       accounts,
 		// 企业相关凭证清单（uid）+ 计数：只影响展示，不改变选号/执行口径。

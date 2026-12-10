@@ -20,6 +20,10 @@ import (
 // 客户端已走，日志口径不同。Aggregate 与 StreamHint 共用同一哨兵（errors.Is 判定）。
 var errEmptyStream = errors.New("upstream stream contained no valid data events")
 
+var errNoValidContent = errors.New("upstream stream contained no valid content")
+
+var errTruncatedStream = errors.New("upstream stream truncated before finish")
+
 // SSE 心跳参数。上游在长思考（deepseek 推理 / kimi 长上下文）期间可能整分钟
 // 一个字节都不发，连自己的 `: heartbeat` 也停；而客户端（Claude Code / Codex /
 // DSH）的空闲阈值是 60–120s——先断的永远是客户端，用户看到「对话到一半断了」，
@@ -39,24 +43,40 @@ const sseKeepaliveFrame = ": keepalive\n\n"
 // upstream_parse 同语义），与客户端断连类错误区分。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
 
+// IsNoValidContentError 报告上游数据帧有效但没有可用输出。
+func IsNoValidContentError(err error) bool { return errors.Is(err, errNoValidContent) }
+
+// IsTruncatedStreamError 报告上游在完成输出前断流。
+func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncatedStream) }
+
+func failedFinishReason(reason string) bool {
+	switch strings.ToLower(reason) {
+	case "error", "failed", "abort", "canceled", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
-		id, model     string
-		created       float64
-		content       strings.Builder
-		reasoning     strings.Builder
-		role          = "assistant"
-		finishReason  = "stop"
-		usage         map[string]any
-		gotAnyContent bool
-		validEvents   int
-		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
-		toolCalls     = map[int]map[string]any{}
-		toolOrder     []int
+		id, model       string
+		created         float64
+		content         strings.Builder
+		reasoning       strings.Builder
+		role            = "assistant"
+		finishReason    = "stop"
+		usage           map[string]any
+		gotAnyContent   bool
+		validEvents     int
+		sawDone         bool // 上游显式发过 data: [DONE]（正常收尾）
+		sawFinishReason bool
+		toolCalls       = map[int]map[string]any{}
+		toolOrder       []int
 		// toolSeq 缺 index 的 tool_call 的分配序号源：跨帧延续「最近分配」槽位，
 		// 同帧内递增（见 mergeToolCallsChunk 注释）。
 		toolSeq int
@@ -171,6 +191,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 				if json.Unmarshal([]byte(payload), &chunk) == nil {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
+					if rawErr, exists := chunk["error"]; exists && rawErr != nil {
+						return nil, &Error{Kind: FrameKind(payload), Status: http.StatusBadGateway, Msg: payload}
+					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
 					}
@@ -190,6 +213,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 								continue
 							}
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+								sawFinishReason = true
+								if failedFinishReason(fr) {
+									return nil, &Error{Kind: ErrServer, Status: http.StatusBadGateway, Msg: "upstream reported finish_reason=" + fr}
+								}
 								finishReason = fr
 							}
 							if delta, ok := c["delta"].(map[string]any); ok {
@@ -211,6 +238,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 							// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
 							// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
 							if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
+								if fr, ok := msg["finish_reason"].(string); ok && failedFinishReason(fr) {
+									return nil, &Error{Kind: ErrServer, Status: http.StatusBadGateway, Msg: "upstream reported finish_reason=" + fr}
+								}
 								mergeMessageFields(msg)
 							}
 						}
@@ -226,6 +256,13 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
+	}
+	hasContent := content.Len() > 0 || reasoning.Len() > 0 || len(toolOrder) > 0
+	if !sawDone && !sawFinishReason && hasContent {
+		return nil, errTruncatedStream
+	}
+	if !hasContent && finishReason != "length" {
+		return nil, errNoValidContent
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -498,8 +535,9 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 type StreamOption func(*streamOptions)
 
 type streamOptions struct {
-	onErrorFrame func(payload string)
-	markup       *MarkupRepair
+	onErrorFrame   func(payload string)
+	onFailedFinish func(payload string)
+	markup         *MarkupRepair
 }
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
@@ -513,12 +551,18 @@ func WithMarkupRepair(r *MarkupRepair) StreamOption {
 	return func(o *streamOptions) { o.markup = r }
 }
 
-// WithErrorFrameObserver 注册"上游以 error 帧报错"的观察者：透传该帧之前先用
-// payload（原始 data 内容）回调一次。给调用方一个**账号处置**的挂载点——
+// WithErrorFrameObserver 注册上游 error 帧观察者：透传该帧之前先用 payload
+// （原始 data 内容）回调一次。给调用方一个**账号处置**的挂载点——
 // 上游「200 + error 帧」是真实形态（6004 限流、内容拦截、审核），此前网关在读
 // 第一帧之前就把账号记成功，限流号被当成健康号；有观察者后可在流尾按帧分类处置。
 func WithErrorFrameObserver(fn func(payload string)) StreamOption {
 	return func(o *streamOptions) { o.onErrorFrame = fn }
+}
+
+// WithFailedFinishObserver 只旁路观察携带 finish_reason 失败值的收尾帧，
+// 不改透传字节，也不与 error 帧观察者共享通道。
+func WithFailedFinishObserver(fn func(payload string)) StreamOption {
+	return func(o *streamOptions) { o.onFailedFinish = fn }
 }
 
 // StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
@@ -765,6 +809,20 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				return 0, werr
 			}
 			return 1, nil
+		}
+		failedFinish := false
+		if choices, ok := obj["choices"].([]any); ok {
+			for _, item := range choices {
+				choice, _ := item.(map[string]any)
+				finishReason, _ := choice["finish_reason"].(string)
+				if failedFinishReason(finishReason) {
+					failedFinish = true
+					break
+				}
+			}
+		}
+		if failedFinish && o.onFailedFinish != nil {
+			o.onFailedFinish(payload)
 		}
 		for _, ch := range repairFrame(obj) {
 			if werr := writeChunk(ch, payload); werr != nil {

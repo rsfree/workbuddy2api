@@ -274,6 +274,58 @@ func TestChatNonStreamAggregates(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamErrorFrameIsNotSuccess(t *testing.T) {
+	const body = "data: {\"error\":{\"code\":6004,\"message\":\"model usage limit exceeded\"}}\n\ndata: [DONE]\n\n"
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		return http.StatusOK, body, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u-error", AccessToken: "at-error", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("response is not JSON: %v body=%s", err, rec.Body)
+	}
+	message := payload["error"].(map[string]any)["message"].(string)
+	if !strings.Contains(message, "6004") {
+		t.Errorf("message=%q does not preserve the upstream error", message)
+	}
+	status, ok := p.Status("u-error")
+	if !ok {
+		t.Fatal("account status missing")
+	}
+	if status.SuccessCount != 0 {
+		t.Errorf("SuccessCount=%d want 0", status.SuccessCount)
+	}
+}
+
+func TestChatStreamFailedFinishIsNotSuccess(t *testing.T) {
+	const body = "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n"
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		return http.StatusOK, body, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u-failed-finish", AccessToken: "at-failed-finish", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+	}
+	status, ok := p.Status("u-failed-finish")
+	if !ok {
+		t.Fatal("account status missing")
+	}
+	if status.SuccessCount != 0 {
+		t.Errorf("SuccessCount=%d want 0", status.SuccessCount)
+	}
+}
+
 func TestChatStreamPassthrough(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, sseOK, true

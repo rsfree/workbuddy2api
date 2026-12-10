@@ -14,9 +14,16 @@ import (
 
 const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
-	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop 分发包版本（5.5.4）。
+	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop 分发包版本。
 	// config upstream.client_version 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.5.4"
+	//
+	// 2026-12-10 从 5.5.4 抬到 5.12.3：本机在装的官方分发包
+	// （/Applications/WorkBuddy.app/Contents/Info.plist CFBundleShortVersionString
+	// 与 app.asar.unpacked/cli/product.json 的 genieVersion）都已是 5.12.3。
+	// 继续自报 5.5.4 等于每个出站请求都在声明"我是七个版本前的客户端"，
+	// 而真实用户群早被自动更新推平 —— 一百个账号同时钉在同一个陈旧版本，
+	// 本身就是一眼可辨的池特征。
+	defaultClientVersion = "5.12.3"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI（2.137.1）。
 	// config upstream.cli_version 可覆盖（空 = 内置默认）。
 	defaultCliVersion = "2.137.1"
@@ -212,6 +219,10 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	}
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
+		// X-Wb-Uid：官方客户端 chat 请求的固定伴生头（2026-12-10 复核
+		// cli/dist/codebuddy-lite-wb.mjs：`"X-Wb-Uid": account.uid`，与 X-User-Id
+		// 同值、每请求必发）。网关此前只发了 X-User-Id，等于少一个真客户端恒定项。
+		req.Header.Set("X-Wb-Uid", a.UID)
 	} else {
 		req.Header.Set("X-No-User-Id", "1")
 	}
@@ -348,10 +359,17 @@ func (c *Client) attributionClientName() string {
 // injectAttribution 注入用量归属头（X-Agent-Purpose / X-IDE-* / X-Product）。
 // 仅在 chat/completions 路径生效（ChatHeaders 调用）。
 //
-// 默认（ClientName 空）即对齐官方 WorkBuddy 桌面端指纹：X-Agent-Purpose="conversation"
-// + X-IDE-Name/Type/Product="WorkBuddy" + X-IDE-Version=client_version，上游用量归因
-// 不再出现 client/agentPurpose 为空的「网关特征」。显式 ClientName="SaaS" 还原旧行为
-// （仅 X-Product="SaaS"，不设 X-IDE-*）；配其他值则四头跟随该值。
+// 默认（ClientName 空）即对齐官方客户端指纹：X-Agent-Purpose="conversation"
+// + X-IDE-Name/Type="WorkBuddy" + X-IDE-Version=client_version
+// + X-Product="SaaS"。显式 ClientName="SaaS" 还原旧行为（只发 X-Product="SaaS"）。
+//
+// X-Product 恒为 "SaaS"（2026-12-10 纠正）：官方客户端的取值来自
+// product.json 的 deploymentType，而官方分发包里它写死就是 "SaaS"
+// （app.asar.unpacked/cli/product.json: `"deploymentType": "SaaS"`）；
+// 客户端拦截器同样写作 `headers[X-Product] = deploymentType ?? "SaaS"`
+// （ProductEndpointHttpInterceptor）。此前把它写成 "WorkBuddy" 属于与
+// X-IDE-Name 的语义串线 —— 真实客户端是 X-Product=SaaS **且** X-IDE-Name=WorkBuddy
+// 同时存在，两者不是二选一。
 func (c *Client) injectAttribution(req *http.Request) {
 	name := c.attributionClientName()
 	if name == "SaaS" {
@@ -362,7 +380,7 @@ func (c *Client) injectAttribution(req *http.Request) {
 	req.Header.Set("X-IDE-Name", name)
 	req.Header.Set("X-IDE-Type", name)
 	req.Header.Set("X-IDE-Version", c.clientVersion())
-	req.Header.Set("X-Product", name)
+	req.Header.Set("X-Product", "SaaS")
 }
 
 // injectDesktopIdentity 注入官方桌面端 chat 的固定身份头。

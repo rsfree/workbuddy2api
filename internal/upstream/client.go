@@ -811,6 +811,11 @@ type Client struct {
 	// 1h TTL + 5min 负缓存），见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
+	// codes 上游业务码 / HTTP 4xx 累计（2026-12-10）。面板概述暴露，
+	// 用途是"看跳变"：某个码突然出现或量级变化 = 上游改了判定规则。
+	// 见 codestats.go。
+	codes codeStats
+
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
@@ -1117,6 +1122,7 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
+		c.noteHTTPStatus(resp.StatusCode)
 		kind := Classify(resp.StatusCode, string(raw))
 		msg := truncate(string(raw), 200)
 		// 401 + `WWW-Authenticate: Bearer ... error="invalid_token"`：APISIX 对**已被
@@ -1137,6 +1143,7 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
 		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
 	}
 	if env.Code != 0 {
+		c.noteBusinessCode(env.Code)
 		kind := Classify(resp.StatusCode, env.Msg)
 		if kind == ErrNone {
 			kind = ErrClient

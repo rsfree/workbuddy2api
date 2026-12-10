@@ -284,12 +284,13 @@ func TestRefreshSessionDead(t *testing.T) {
 }
 
 func TestChatStreamSendsHeadersAndStreamTrue(t *testing.T) {
-	var gotAuth, gotUID, gotProduct string
+	var gotAuth, gotUID, gotProduct, gotWbUID string
 	var gotBody []byte
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		gotAuth = r.Header.Get("Authorization")
 		gotUID = r.Header.Get("X-User-Id")
 		gotProduct = r.Header.Get("X-Product")
+		gotWbUID = r.Header.Get("X-Wb-Uid")
 		gotBody, _ = io.ReadAll(r.Body)
 		return &http.Response{
 			StatusCode: 200,
@@ -306,8 +307,14 @@ func TestChatStreamSendsHeadersAndStreamTrue(t *testing.T) {
 		t.Errorf("200 response should carry nil body, got %q", respBody)
 	}
 	rc.Close()
-	if gotAuth != "Bearer at" || gotUID != "u1" || gotProduct != "WorkBuddy" {
+	// X-Product 恒为 "SaaS"（官方 product.json deploymentType），不是品牌名。
+	// 品牌走在 X-IDE-Name/Type 上，两者不是二选一（见 injectAttribution 注释）。
+	if gotAuth != "Bearer at" || gotUID != "u1" || gotProduct != "SaaS" {
 		t.Errorf("headers: auth=%q uid=%q product=%q", gotAuth, gotUID, gotProduct)
+	}
+	// X-Wb-Uid 与 X-User-Id 同值、每请求必发（官方客户端两次出现该头）。
+	if gotWbUID != "u1" {
+		t.Errorf("X-Wb-Uid=%q want u1", gotWbUID)
 	}
 	if !bytes.Contains(gotBody, []byte(`"stream":true`)) {
 		t.Errorf("stream not forced: %s", gotBody)

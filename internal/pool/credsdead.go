@@ -67,12 +67,30 @@ func IsSessionDeadReason(reason string) bool {
 // 已 disabled 的号仍会打标签（幂等覆盖时刻/文案）：禁用原因可能是别的（例如先被
 // 人工禁用再被发现凭证死了），标签要反映最新证据。uid 不存在返回 false。
 func (p *Pool) MarkCredsDead(uid, msg string) bool {
+	ok, newly := p.markCredsDeadLocked(uid, msg)
+	if ok && newly {
+		// 熔断计数只认**新打标**（首次判死）。同一个号每条 401 都会再次进这里
+		// （幂等覆盖时刻/文案），若不去重，一个死号被重试三次就够把熔断器打爆，
+		// 反而掩盖了真实的批量形态（2026-12-10：94 个号被判死，若按调用次数计数
+		// 会在第一个号上误触发）。
+		//
+		// 语义见 RiskGuard.NoteSessionRevoked：5 分钟 3 个号被判死 = 上游在执行
+		// 批量清理，立即叫停所有自动化入口，避免把还没被点到的号一个个撞出来。
+		p.NoteSessionRevoked(time.Now())
+	}
+	return ok
+}
+
+// markCredsDeadLocked 打标签 + 禁用的本体。newly 报告本次是否为**首次**打标
+// （此前 credsDead 为假），供调用方决定是否计入风控熔断。
+func (p *Pool) markCredsDeadLocked(uid, msg string) (ok, newly bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		return false
+	e, found := p.byUID[uid]
+	if !found {
+		return false, false
 	}
+	newly = !e.credsDead
 	e.credsDead = true
 	e.credsDeadAt = time.Now()
 	if msg = strings.TrimSpace(msg); msg != "" {
@@ -82,7 +100,7 @@ func (p *Pool) MarkCredsDead(uid, msg string) bool {
 		p.disableLocked(e, credsDeadReason)
 	}
 	p.dirty.Store(true)
-	return true
+	return true, newly
 }
 
 // ClearCredsDead 清标签（重新登录 / 人工复活 / 请求成功的路径调用）。

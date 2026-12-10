@@ -753,6 +753,62 @@ func TestAggregateEmptyStreamError(t *testing.T) {
 	}
 }
 
+func TestAggregateRejectsFailedAndIncompleteStreams(t *testing.T) {
+	errorFrame := `data: {"error":{"code":6004,"message":"model rate limit"}}` + "\n\ndata: [DONE]\n\n"
+	_, err := Aggregate(strings.NewReader(errorFrame))
+	var ue *Error
+	if !errors.As(err, &ue) || ue.Kind != ErrSoftRate || !strings.Contains(ue.Msg, "6004") {
+		t.Fatalf("error frame: err=%v envelope=%+v", err, ue)
+	}
+
+	interleaved := `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\n" +
+		`data: {"error":{"code":6004,"message":"limited"}}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\ndata: [DONE]\n\n"
+	resp, err := Aggregate(strings.NewReader(interleaved))
+	if !errors.As(err, &ue) || resp != nil {
+		t.Fatalf("interleaved error frame: resp=%v err=%v", resp, err)
+	}
+
+	_, err = Aggregate(strings.NewReader(`data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"error"}]}` + "\n\ndata: [DONE]\n\n"))
+	if !errors.As(err, &ue) || ue.Kind != ErrServer {
+		t.Fatalf("failed finish_reason: err=%v envelope=%+v", err, ue)
+	}
+	resp, err = Aggregate(strings.NewReader(`data: {"choices":[{"message":{"role":"assistant","content":"hi","finish_reason":"error"}}]}` + "\n\ndata: [DONE]\n\n"))
+	if !errors.As(err, &ue) || ue.Kind != ErrServer || resp != nil {
+		t.Fatalf("message failed finish_reason: resp=%v err=%v envelope=%+v", resp, err, ue)
+	}
+
+	_, err = Aggregate(strings.NewReader(`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n"))
+	if !IsTruncatedStreamError(err) {
+		t.Fatalf("truncated stream error=%v", err)
+	}
+
+	_, err = Aggregate(strings.NewReader(`data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"))
+	if !IsNoValidContentError(err) {
+		t.Fatalf("usage-only error=%v", err)
+	}
+
+	_, err = Aggregate(strings.NewReader(`data: {"error":{"message":"bad"}}`))
+	if !errors.As(err, &ue) {
+		t.Fatalf("error frame followed by EOF: err=%v", err)
+	}
+}
+
+func TestAggregateAllowsEmptyLengthAndUnknownFinishReason(t *testing.T) {
+	length, err := Aggregate(strings.NewReader(`data: {"choices":[{"delta":{},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n"))
+	if err != nil || length == nil {
+		t.Fatalf("empty length response=%v err=%v", length, err)
+	}
+	weird, err := Aggregate(strings.NewReader(`data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"weird"}]}` + "\n\ndata: [DONE]\n\n"))
+	if err != nil {
+		t.Fatalf("unknown finish reason err=%v", err)
+	}
+	choice := weird["choices"].([]any)[0].(map[string]any)
+	if choice["finish_reason"] != "weird" {
+		t.Fatalf("finish_reason=%v want weird", choice["finish_reason"])
+	}
+}
+
 // TestStreamEmptyFramesCase 覆盖流式空流检测：0 有效帧时写 error 帧（error 字段存活）,
 // 恰好一个 [DONE]，并返回非 nil error。
 func TestStreamEmptyFramesCase(t *testing.T) {
@@ -943,6 +999,44 @@ func TestStreamHintErrorFrameObserver(t *testing.T) {
 	}
 	if normalObserved != 0 {
 		t.Fatalf("正常流触发了观察者 %d 次，want 0", normalObserved)
+	}
+}
+
+func TestStreamHintObservesFailedFinishReasonWithoutChangingFrame(t *testing.T) {
+	const payload = `{"id":"x1","object":"chat.completion.chunk","foo":"bar","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`
+	raw := "data: " + payload + "\n\ndata: [DONE]\n\n"
+	baseline := httptest.NewRecorder()
+	if err := StreamHint(baseline, strings.NewReader(raw), nil); err != nil {
+		t.Fatal(err)
+	}
+	var observed []string
+	var errorFrameObserved int
+	rec := httptest.NewRecorder()
+	if err := StreamHint(rec, strings.NewReader(raw), nil,
+		WithFailedFinishObserver(func(got string) { observed = append(observed, got) }),
+		WithErrorFrameObserver(func(string) { errorFrameObserved++ })); err != nil {
+		t.Fatal(err)
+	}
+	if len(observed) != 1 || observed[0] != payload {
+		t.Fatalf("observed=%v want [%s]", observed, payload)
+	}
+	if got, want := rec.Body.String(), baseline.Body.String(); got != want {
+		t.Fatalf("observer changed output bytes:\n got: %q\nwant: %q", got, want)
+	}
+	if errorFrameObserved != 0 {
+		t.Fatalf("failed finish frame triggered error-frame observer %d times", errorFrameObserved)
+	}
+
+	stopRaw := "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	var stopObserved int
+	stopRec := httptest.NewRecorder()
+	if err := StreamHint(stopRec, strings.NewReader(stopRaw), nil, WithFailedFinishObserver(func(string) {
+		stopObserved++
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if stopObserved != 0 {
+		t.Fatalf("stop finish_reason triggered observer %d times", stopObserved)
 	}
 }
 

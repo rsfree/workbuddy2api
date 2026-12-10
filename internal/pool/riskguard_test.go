@@ -3,6 +3,8 @@ package pool
 import (
 	"testing"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
 // 熔断口径（2026-11-01 定）：5 分钟窗口内 ≥3 次 11140 → 熔断 30 分钟。
@@ -85,6 +87,9 @@ func TestRiskGuardNilSafe(t *testing.T) {
 	if g.Note(time.Now()) {
 		t.Error("nil guard 不该报触发")
 	}
+	if g.NoteSessionRevoked(time.Now()) {
+		t.Error("nil guard 不该报吊销触发")
+	}
 	var p *Pool
 	if p.RiskTripped(time.Now()) {
 		t.Error("nil pool 不该报熔断")
@@ -92,9 +97,75 @@ func TestRiskGuardNilSafe(t *testing.T) {
 	if p.NoteUpstreamBan(time.Now()) {
 		t.Error("nil pool 不该报触发")
 	}
+	if p.NoteSessionRevoked(time.Now()) {
+		t.Error("nil pool 不该报吊销触发")
+	}
 	// 零值 Pool（未 New）也要能用
 	var zp Pool
 	if zp.RiskTripped(time.Now()) {
 		t.Error("零值 Pool 初始不该熔断")
+	}
+}
+
+// 会话批量吊销与 11140 共用同一闸门、同一窗口、同一阈值，但分桶计数：
+// 12-10 线上 94/100 个号被判死而当天 11140=0，旧熔断器完全没反应。
+func TestRiskGuardSessionRevokedTripsAtThreshold(t *testing.T) {
+	g := NewRiskGuard()
+	base := time.Date(2026, 12, 10, 20, 25, 0, 0, time.Local)
+
+	for i := 0; i < RevokeThreshold-1; i++ {
+		if g.NoteSessionRevoked(base.Add(time.Duration(i) * time.Second)) {
+			t.Fatalf("第 %d 次不该触发", i+1)
+		}
+	}
+	if !g.NoteSessionRevoked(base.Add(time.Duration(RevokeThreshold) * time.Second)) {
+		t.Fatalf("第 %d 个号被判死（达阈值）必须触发", RevokeThreshold)
+	}
+	if !g.Tripped(base.Add(time.Minute)) {
+		t.Error("触发后应处于熔断期")
+	}
+	st := g.Snapshot(base.Add(time.Minute))
+	if st.Revoked != int64(RevokeThreshold) {
+		t.Errorf("Revoked=%d want %d", st.Revoked, RevokeThreshold)
+	}
+	if st.Reason != RiskReasonRevoke {
+		t.Errorf("Reason=%q want %q", st.Reason, RiskReasonRevoke)
+	}
+	// 吊销信号不该把 11140 的计数也带上去（两个桶独立）。
+	if st.Bans != 0 || st.WindowHits != 0 {
+		t.Errorf("吊销不该污染 11140 计数：bans=%d hits=%d", st.Bans, st.WindowHits)
+	}
+}
+
+// 同一个号被重复判死不能重复计数 —— MarkCredsDead 是幂等覆盖，
+// 每条 401 都会再进一次；若按调用次数计数，一个死号重试三次就能把熔断器打爆，
+// 真实的批量形态反而被掩盖。
+func TestMarkCredsDeadCountsOnlyFirstTime(t *testing.T) {
+	p := New("")
+	base := time.Now()
+	for i := 0; i < 5; i++ {
+		uid := "u-same"
+		if i == 0 {
+			p.Add(&auth.Auth{UID: uid, AccessToken: "t"})
+		}
+		if !p.MarkCredsDead(uid, "401 invalid_token") {
+			t.Fatalf("第 %d 次调用应返回 true（号存在）", i+1)
+		}
+	}
+	st := p.RiskState(base)
+	if st.Revoked != 1 {
+		t.Errorf("同一号重复判死只该计 1 次，Revoked=%d", st.Revoked)
+	}
+	if st.Tripped {
+		t.Error("单号重复判死不该触发熔断")
+	}
+	// 不同号才继续累加，到阈值才熔断。
+	for _, uid := range []string{"u-a", "u-b"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "t"})
+		p.MarkCredsDead(uid, "401 invalid_token")
+	}
+	if !p.RiskTripped(time.Now()) {
+		st = p.RiskState(time.Now())
+		t.Fatalf("3 个不同号被判死应熔断：revoked=%d hits=%d", st.Revoked, st.RevokeWindowHits)
 	}
 }

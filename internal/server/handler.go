@@ -1642,6 +1642,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 组装请求上下文做判定）。
 			// errFrame：上游 error 帧原文（观察者旁路采集），用于流尾的账号处置。
 			var errFrame string
+			var failedFinish string
 			// 标记修复：上游在没有 tools 的请求里会把工具调用吐成原生标记文本，
 			// 这里在透传前还原成 delta.tool_calls（见 upstream/dsml.go）。
 			// 第二个参数为 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
@@ -1654,6 +1655,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
+				upstream.WithFailedFinishObserver(func(payload string) { failedFinish = payload }),
 				upstream.WithMarkupRepair(repair))
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
@@ -1677,6 +1679,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
+			case failedFinish != "":
+				// finish_reason 失败值只能说明本轮生成失败，没有可分类的上游业务码；
+				// 记失败观测，但不据此处罚账号。
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeStreamError
+				log.Printf("WARN: [server] stream acct=%s model=%s: upstream failed finish_reason payload=%s",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, logfmt.Truncate(failedFinish, 200))
 			case sErr != nil:
 				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
 				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
@@ -1758,9 +1767,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		rc.Close()
 		if err != nil {
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
-			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
-			st.status = http.StatusBadGateway
+			// 上游明确失败帧与聚合解析失败都在此收敛为失败观测；此分支不记成功、
+			// 不清模型阻塞，也不建立会话粘性。
+			status, code, msg := http.StatusBadGateway, "upstream_parse", err.Error()
+			hint := ""
+			var ue *upstream.Error
+			if errors.As(err, &ue) {
+				h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, bareModel, ue)
+				msg = ue.Msg
+				switch ue.Kind {
+				case upstream.ErrSoftRate:
+					status, code = http.StatusTooManyRequests, "rate_limit_exceeded"
+				case upstream.ErrHardCredit, upstream.ErrWafBlock, upstream.ErrSessionDead, upstream.ErrServer:
+					status = http.StatusServiceUnavailable
+				}
+				hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)
+			}
+			writeOpenAIErrorHint(w, status, code, msg, hint)
+			st.status = status
 			st.outcome = reqlog.OutcomeHTTPError
 			return
 		}
@@ -2099,7 +2123,18 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//     打「凭证已失效」标签（MarkCredsDead 顺手禁用），面板据此一键剔除；
 		//   - 12153 offline session：可能被临时性触发，沿用原判（禁用，见 issue P0-1）。
 		if uerr != nil && upstream.IsCredsDead(uerr) {
-			h.cfg.Pool.MarkCredsDead(uid, uerr.Msg)
+			// MarkCredsDead 内部按"首次打标"喂熔断计数器（同一号重复 401 不重复计）。
+			// 批量吊销不是单号故障：2026-12-10 20:25–20:30 十分钟内 94/100 个号被判死，
+			// 而当天 11140 = 0 —— 上游把处置手段从封号换成了"软踢"，成批出现即清理。
+			// 熔断一旦触发，自动化入口（成长队列/任务清扫/新任务即时执行）全部停手，
+			// 避免拿还没被点到的号继续去撞名单；注意代理请求本身不受此闸门保护。
+			if h.cfg.Pool.MarkCredsDead(uid, uerr.Msg) {
+				st := h.cfg.Pool.RiskState(time.Now())
+				if st.Tripped && st.Trips > 0 && st.RevokeWindowHits == pool.RevokeThreshold {
+					log.Printf("RISK: 上游会话批量吊销熔断已触发（%ds 内 %d 个账号被判死，阈值 %d，累计吊销 %d/熔断 %d 次）→ 自动化任务暂停 %ds；最后一次命中 acct=%s",
+						st.WindowSec, st.RevokeWindowHits, pool.RevokeThreshold, st.Revoked, st.Trips, st.CooldownS, uid)
+				}
+			}
 			return
 		}
 		h.cfg.Pool.Disable(uid, "12153 session dead")

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -454,7 +455,10 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx)
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				// 定时触发走错峰版本：整点全量刷会在同一秒打出几十个 refresh，
+				// 2026-12-09 22:00 实测被上游 429 打回 13 个（见 RunKeepaliveSpread 注释）。
+				// 面板「立即刷新」仍走 RunKeepaliveNow。
+				s.RunKeepaliveSpread(ctx)
 			case taskBlackcat:
 				s.RunBlackcatNow()
 			case taskGrowth:
@@ -639,42 +643,180 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 	return false
 }
 
+// —— keepalive 错峰（2026-12-10）——
+//
+// 背景：keepalive 原本是「到点全量刷」。2026-12-09 22:00:00 的实测是：整点触发后
+// 同一秒内有 13 个账号的 refresh 被上游以 429 "Too Many Requests" 打回，而当时池里
+// 只有百来个号 —— 也就是说每天 22:00 我们都在自己制造一次「同一源地址、同一秒、
+// 几十个 refresh」的尖峰。这既是明确的滥用信号，也让刷新本身大量失败（失败的号
+// 当天没有续期，RT 还留着没消费，第二天 22:00 又撞一次）。
+//
+// 修法：定时触发改走 RunKeepaliveSpread —— 把每个号的刷新时刻用
+// hash(uid + 当天日期) 分散到窗口内（每天不同），同时在途 refresh 数封顶。
+// 面板「立即刷新」仍走 RunKeepaliveNow（人已经在等结果，不该让他等一小时）。
+const (
+	// keepaliveSpreadWindow 定时 keepalive 的错峰窗口。一小时足够把百号量级摊薄到
+	// 每秒 0.03 个刷新，又不至于跨到下一次排程。
+	keepaliveSpreadWindow = time.Hour
+	// keepaliveConcurrency 同时在途的 refresh 上限。上游对单源地址的并发很敏感，
+	// 2 是「刷得完」与「不触发限流」之间的折中。
+	keepaliveConcurrency = 2
+	// keepaliveRateLimitRetry 被限流打回后的重试间隔。上游给了 Retry-After 就取
+	// 两者较大者（宁可等久一点，也别把同一秒的尖峰连撞两次）。
+	keepaliveRateLimitRetry = 90 * time.Second
+)
+
+// keepaliveSlot 返回某账号当天在错峰窗口内的偏移量（0..window）。
+// 用 uid + 日期哈希：同一个号每天的刷新时刻不同（避免「每天同一秒」变成新的时间
+// 指纹），同一天内幂等。
+func keepaliveSlot(uid, day string, window time.Duration) time.Duration {
+	if window <= 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(uid))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(day))
+	return time.Duration(h.Sum64() % uint64(window))
+}
+
+// refreshOne 刷新单个账号并处理 session 死亡。返回的 error 仅供调用方判断是否
+// 值得重试（限流类），所有处置与日志都在这里完成。
+// 12153 走 Pool.NoteSessionDead 的**连续计数**语义：一次失败不杀号，连续
+// sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）；
+// invalid_token 是确定性终态，一次即打「凭证已失效」标签并禁用。
+func (s *Scheduler) refreshOne(st pool.Status) error {
+	a := s.cfg.Pool.AuthByUID(st.UID)
+	if a == nil || a.RefreshTokenValue() == "" {
+		return nil
+	}
+	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		var ue *upstream.Error
+		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
+			if upstream.IsCredsDead(err) {
+				s.cfg.Pool.MarkCredsDead(st.UID, ue.Msg)
+				log.Printf("keepalive %s: 401 invalid_token 凭证已失效 — 已打标签并禁用（面板可一键剔除）", logfmt.Label(st.UID, st.Nickname))
+			} else if s.cfg.Pool.NoteSessionDead(st.UID) {
+				log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+			}
+		}
+		return err
+	}
+	s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+	if err := a.SaveAtomic(); err != nil {
+		log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+	}
+	return nil
+}
+
+// refreshOneWithRetry 在 refreshOne 之上给限流一次重试机会。
+// 只对 ErrSoftRate 重试：session 死亡重试没有意义（RT 已被撤销），网络抖动
+// 由下一轮排程兜底即可。
+func (s *Scheduler) refreshOneWithRetry(ctx context.Context, st pool.Status) {
+	err := s.refreshOne(st)
+	if err == nil {
+		return
+	}
+	var ue *upstream.Error
+	if !errors.As(err, &ue) || ue.Kind != upstream.ErrSoftRate {
+		return
+	}
+	wait := keepaliveRateLimitRetry
+	if ue.RetryAfter > wait {
+		wait = ue.RetryAfter
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(wait):
+	}
+	log.Printf("keepalive %s: 限流退避 %s 后重试一次", logfmt.Label(st.UID, st.Nickname), wait)
+	_ = s.refreshOne(st)
+}
+
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
 // 禁用账号默认跳过；若 schedule.include_disabled_in_tasks 打开，禁用号也会续期 token
 // （这是轮换用法下把闲置号保持可用的关键），但**不再对已禁用的号重复计数 12153**——
 // 它已经是终态，再计一次只会打出一行「— 禁用」的误导日志。
-// 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
-// 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
-// 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
+//
+// 语义是「立即、全量、串行」：面板手动刷新走这里（操作者在等结果）。
+// 定时排程不走这里，走 RunKeepaliveSpread（错峰）。
 func (s *Scheduler) RunKeepaliveNow() {
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
 		}
-		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.RefreshTokenValue() == "" {
+		_ = s.refreshOne(st)
+	}
+}
+
+// RunKeepaliveSpread 定时 keepalive：全池刷新错峰摊到 keepaliveSpreadWindow 内，
+// 在途并发封顶 keepaliveConcurrency。ctx 取消时未轮到的号本轮不刷 ——
+// 少刷一天不会掉号，硬撑着把尖峰刷完才可能。
+func (s *Scheduler) RunKeepaliveSpread(ctx context.Context) {
+	s.runKeepaliveSpread(ctx, keepaliveSpreadWindow, keepaliveConcurrency)
+}
+
+// runKeepaliveSpread 是 RunKeepaliveSpread 的参数化本体（窗口/并发可注入，便于测试）。
+func (s *Scheduler) runKeepaliveSpread(ctx context.Context, window time.Duration, concurrency int) {
+	if s == nil || s.cfg.Pool == nil {
+		return
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	includeDisabled := s.includeDisabledInTasks()
+	day := time.Now().Format("20060102")
+	type job struct {
+		st    pool.Status
+		delay time.Duration
+	}
+	var jobs []job
+	for _, st := range s.cfg.Pool.List() {
+		if st.Disabled && !includeDisabled {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			// invalid_token 是确定性终态（refresh 换不回来）：一次即打「凭证已失效」
-			// 标签并禁用，面板可一键剔除；12153 才走连续计数（可能误报）。
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				if upstream.IsCredsDead(err) {
-					s.cfg.Pool.MarkCredsDead(st.UID, ue.Msg)
-					log.Printf("keepalive %s: 401 invalid_token 凭证已失效 — 已打标签并禁用（面板可一键剔除）", logfmt.Label(st.UID, st.Nickname))
-				} else if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-				}
+		if a := s.cfg.Pool.AuthByUID(st.UID); a == nil || a.RefreshTokenValue() == "" {
+			continue
+		}
+		jobs = append(jobs, job{st: st, delay: keepaliveSlot(st.UID, day, window)})
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	log.Printf("keepalive 错峰：%d 个账号在 %s 窗口内按哈希时刻分散刷新（并发上限 %d）",
+		len(jobs), window, concurrency)
+
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	var skipped atomic.Int64
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j job) {
+			defer wg.Done()
+			timer := time.NewTimer(j.delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				skipped.Add(1)
+				return
+			case <-timer.C:
 			}
-			continue
-		}
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-		}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				skipped.Add(1)
+				return
+			}
+			s.refreshOneWithRetry(ctx, j.st)
+		}(j)
+	}
+	wg.Wait()
+	if n := skipped.Load(); n > 0 {
+		log.Printf("keepalive 错峰：本轮有 %d 个账号未刷新（上下文取消）", n)
 	}
 }
 
